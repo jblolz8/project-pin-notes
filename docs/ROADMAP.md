@@ -11,7 +11,7 @@ Staged vertical milestones for building Pin Notes. **`[Foundry Core]`** items ta
 - [x] `[Human Gate]` Initial commit & push to `https://github.com/jblolz8/project-pin-notes`
 
 ## Stage 1 — Headless Core Engine (`src/core/`, Zero Win32 Dependencies)
-- [ ] `[Human Gate]` **Stage 1.0 Bootstrap & Pre-Code Plan:** Run **Plan Council** on `src/core/` interfaces, then scaffold `.\build.ps1` (plus optional `CMakeLists.txt`), vendor `md4c`, and verify a `<2s` passing native C++20 unit test build
+- [x] `[Human Gate]` **Stage 1.0 Bootstrap & Pre-Code Plan:** Run **Plan Council** on `src/core/` interfaces, then scaffold `.\build.ps1` (plus optional `CMakeLists.txt`), vendor `md4c`, and verify a `<2s` passing native C++20 unit test build
 - [ ] `[Foundry Core]` **Slice 1.1 — `NoteStore`:** Shared document model (**Temporary Notes** defaulting to `Untitled N.md`, **Opened Notes** with path deduplication, Clean/Dirty/Missing states, delete/close cascade events, multi-window observer bus)
 - [ ] `[Foundry Core]` **Slice 1.2 — `SessionPersistence`:** Atomic UTF-8 `.md` temp-note files + zero-dependency UTF-8 key-value/INI session manifest (round-trip & corruption tests per [ADR-0004](adr/0004-zero-dep-persistence-and-line-endings.md))
 - [ ] `[Foundry Core]` **Slice 1.3 — `MarkdownParser`:** `md4c` wrapper for the v1 `.md` subset (skipping parsing for `.txt`), **Chapters Panel** heading extraction (`#`–`######`), and exact byte-offset task-checkbox (`- [ ]` / `- [x]`) toggling preserving `CRLF`/`LF`
