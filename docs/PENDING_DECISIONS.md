@@ -1,6 +1,6 @@
 # Pending Decisions (Human-Agency Parking Lot)
 
-**Next ID:** DEC-024
+**Next ID:** DEC-026
 
 Open creative, visual, UX, and product-direction decisions reserved for human direction. Autonomous workflows (**Foundry**, Councils) must **never** guess or hardcode assumptions in these areas until resolved here.
 
@@ -65,3 +65,13 @@ Open creative, visual, UX, and product-direction decisions reserved for human di
   - **Area / Seam:** `src/ui/MainWindow.cpp`
   - **What's Ready:** Inline rename commits on Enter/blur/quit and cancels on Escape safely.
   - **Human Action Needed:** Confirm whether scrolling the Left Panel while inline rename is active should commit/cancel or reposition `rename_edit_`.
+
+- **`DEC-024` `[FEEL/UX]` — Save / `Save As...` Error Dialog Detail Wording**
+  - **Area / Seam:** `src/ui/NoteDialogActions.cpp`
+  - **What's Ready:** Shared Save / `Save As...` dialog orchestration preserves concise static error copy cleanly across `MainWindow` and `PopOutWindow`.
+  - **Human Action Needed:** Confirm whether error `MessageBoxW` dialogs should keep concise static copy or include underlying diagnostic details.
+
+- **`DEC-025` `[FEEL/UX]` — Stage 3.5 Live Multi-Window Pop-Out Playtest & Narrow Title-Bar Button Spacing**
+  - **Area / Seam:** `src/ui/PopOutWindow.cpp`, `src/ui/AppCoordinator.cpp`, `src/ui/MainWindow.cpp`
+  - **What's Ready:** Full `PopOutWindow` (2-panel `.md` / 1-panel `.txt`, `WS_EX_ACCEPTFILES=0`, independent `WindowLayerManager`, `TaskbarCreated` re-attach, max-1 ownership, live sync, shortcut routing, and session restore/save) verified across `218/218` platform tests.
+  - **Human Action Needed:** During live playtest of `build\PinNotes.exe`, inspect title-bar caption legibility vs. `Normal/Top/Desktop/_/□/X` button crowding near the 300 DIP minimum width, multi-window `Win+D` / Close-to-Tray coexistence, and Pop-Out shortcut feel.

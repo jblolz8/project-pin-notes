@@ -7,6 +7,7 @@
 #include "ui/AppCoordinator.hpp"
 #include "ui/BorderlessChrome.hpp"
 #include "ui/MarkdownRenderer.hpp"
+#include "ui/NoteDialogActions.hpp"
 
 #include <commdlg.h>
 #include <shellapi.h>
@@ -113,6 +114,7 @@ bool MainWindow::create(HINSTANCE instance,
     instance_ = (instance != nullptr) ? instance : ::GetModuleHandleW(nullptr);
     single_instance_wakeup_msg_ = single_instance_wakeup_msg;
     allow_quit_ = false;
+    quit_state_cached_ = false;
 
     HICON class_big = static_cast<HICON>(::LoadImageW(
         instance_, MAKEINTRESOURCEW(IDI_PIN_NOTES), IMAGE_ICON,
@@ -159,6 +161,7 @@ bool MainWindow::create(HINSTANCE instance,
     if (hwnd_ == nullptr) {
         return false;
     }
+    coordinator_.register_main_window(this);
 
     ::SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(class_big));
     ::SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(class_small));
@@ -251,6 +254,7 @@ bool MainWindow::create(HINSTANCE instance,
 }
 
 void MainWindow::destroy() noexcept {
+    coordinator_.unregister_main_window(this);
     if (store_sub_id_ != core::kInvalidSubscriptionId) {
         coordinator_.store().unsubscribe(store_sub_id_);
         store_sub_id_ = core::kInvalidSubscriptionId;
@@ -679,7 +683,9 @@ bool MainWindow::request_quit() {
 
     if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
         coordinator_.cache_main_window_state(capture_window_state());
+        quit_state_cached_ = true;
     }
+    coordinator_.prepare_for_quit();
     (void)coordinator_.save_session_manifest();
     allow_quit_ = true;
     if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
@@ -1036,12 +1042,7 @@ const MainWindow::ListRowHit* MainWindow::hit_list_row(int x_px, int y_px) const
 }
 
 bool MainWindow::confirm_yes_no(std::wstring_view title, std::wstring_view msg) const {
-    if (dialog_hooks_.prompt_confirm_yes_no) {
-        return dialog_hooks_.prompt_confirm_yes_no(hwnd_, title, msg);
-    }
-    std::wstring t(title);
-    std::wstring m(msg);
-    return ::MessageBoxW(hwnd_, m.c_str(), t.c_str(), MB_YESNO | MB_ICONQUESTION) == IDYES;
+    return confirm_yes_no_dialog(hwnd_, title, msg, &dialog_hooks_.prompt_confirm_yes_no);
 }
 
 int MainWindow::prompt_save_discard_cancel(std::wstring_view title, std::wstring_view msg) const {
@@ -1075,27 +1076,7 @@ std::optional<std::wstring> MainWindow::pick_open_file_path() const {
 
 std::optional<std::wstring> MainWindow::pick_save_file_path(
     std::wstring_view suggested_name) const {
-    if (dialog_hooks_.pick_save_file) {
-        return dialog_hooks_.pick_save_file(hwnd_, suggested_name);
-    }
-    std::wstring buf(32768, L'\0');
-    const std::size_t copy_len = std::min(suggested_name.size(), buf.size() - 1);
-    std::copy_n(suggested_name.data(), copy_len, buf.data());
-
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd_;
-    ofn.lpstrFilter =
-        L"Markdown (*.md)\0*.md\0Text (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = buf.data();
-    ofn.nMaxFile = static_cast<DWORD>(buf.size());
-    ofn.lpstrDefExt = L"md";
-    ofn.Flags = OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_OVERWRITEPROMPT;
-    if (::GetSaveFileNameW(&ofn) == FALSE) {
-        return std::nullopt;
-    }
-    buf.resize(std::wcslen(buf.c_str()));
-    return buf;
+    return pick_save_file_dialog(hwnd_, suggested_name, &dialog_hooks_.pick_save_file);
 }
 
 void MainWindow::action_new_temporary_note() {
@@ -1126,64 +1107,15 @@ void MainWindow::action_open_file() {
 }
 
 bool MainWindow::action_save_note(core::NoteId id) {
-    if (id == core::kInvalidNoteId) {
-        return false;
-    }
-    const SaveNoteOutcome res = coordinator_.save_note(id);
-    if (res.status == SaveNoteStatus::Saved) {
-        return true;
-    }
-    if (res.status == SaveNoteStatus::NeedsSaveAs) {
-        return action_save_note_as(id);
-    }
-    coordinator_.notify_user_message(
-        hwnd_, L"Pin Notes — Save", L"Failed to save the note to disk.", MB_OK | MB_ICONERROR);
-    return false;
+    const SaveDialogCallbacks callbacks{&dialog_hooks_.prompt_confirm_yes_no,
+                                        &dialog_hooks_.pick_save_file};
+    return execute_save_note_action(hwnd_, coordinator_, id, callbacks);
 }
 
 bool MainWindow::action_save_note_as(core::NoteId id) {
-    const core::NoteRecord* rec = coordinator_.store().find(id);
-    if (rec == nullptr) {
-        return false;
-    }
-    const bool is_temp = (rec->kind == core::NoteKind::Temporary);
-    const std::wstring_view confirm_msg =
-        is_temp ? L"Promote this Temporary Note to an Opened Note via Save As?"
-                : L"Save this note to a new file path and rebind it in place?";
-    if (!confirm_yes_no(L"Pin Notes — Save As", confirm_msg)) {
-        return false;
-    }
-
-    std::wstring suggested = L"note.md";
-    if (auto conv = platform::utf8_to_wide(rec->title); conv.has_value() && !conv->empty()) {
-        suggested = std::move(*conv);
-    }
-    const auto dest_wide = pick_save_file_path(suggested);
-    if (!dest_wide.has_value() || dest_wide->empty()) {
-        return false;
-    }
-    const auto dest_utf8 = platform::wide_to_utf8(*dest_wide);
-    if (!dest_utf8.has_value() || dest_utf8->empty()) {
-        return false;
-    }
-
-    if (const auto collision = coordinator_.preview_save_as_collision(id, *dest_utf8);
-        collision.has_value()) {
-        if (!confirm_yes_no(
-                L"Pin Notes — Replace Tracked Note",
-                L"That destination file is already open in Pin Notes. Overwrite and merge onto it?")) {
-            return false;
-        }
-    }
-
-    const SaveAsOutcome res = coordinator_.save_note_as(id, *dest_utf8);
-    if (!res.ok) {
-        coordinator_.notify_user_message(
-            hwnd_, L"Pin Notes — Save As", L"Failed to save the note to the selected path.",
-            MB_OK | MB_ICONERROR);
-        return false;
-    }
-    return true;
+    const SaveDialogCallbacks callbacks{&dialog_hooks_.prompt_confirm_yes_no,
+                                        &dialog_hooks_.pick_save_file};
+    return execute_save_note_as_action(hwnd_, coordinator_, id, callbacks);
 }
 
 bool MainWindow::action_close_opened_note(core::NoteId id) {
@@ -1634,6 +1566,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 const WatcherProcessResult res =
                     coordinator_.process_file_watcher_events(coordinator_.current_time_ms());
                 refresh_watcher_banner();
+                coordinator_.refresh_popout_watcher_banners();
                 if (res.needs_retry && wparam == kFileWatcherDebounceTimerId) {
                     ::SetTimer(hwnd, kFileWatcherRetryTimerId, 200, nullptr);
                 }
@@ -1914,7 +1847,10 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         }
 
         case WM_DESTROY:
-            coordinator_.cache_main_window_state(capture_window_state());
+            if (!quit_state_cached_) {
+                coordinator_.cache_main_window_state(capture_window_state());
+            }
+            coordinator_.unregister_main_window(this);
             ::KillTimer(hwnd, kFileWatcherDebounceTimerId);
             ::KillTimer(hwnd, kFileWatcherRetryTimerId);
             if (store_sub_id_ != core::kInvalidSubscriptionId) {

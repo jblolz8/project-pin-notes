@@ -1,0 +1,935 @@
+#include "ui/PopOutWindow.hpp"
+
+#include "platform/Utf8Win32.hpp"
+#include "resource.h"
+#include "ui/AppCoordinator.hpp"
+#include "ui/BorderlessChrome.hpp"
+#include "ui/MarkdownRenderer.hpp"
+#include "ui/NoteDialogActions.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+namespace pin_notes::ui {
+
+namespace {
+
+constexpr int kResizeBorderDip = 6;
+constexpr int kMinPopOutWidthDip = 300;
+constexpr int kMinPopOutHeightDip = 220;
+
+bool contains_px(const core::RectPx& r, int x, int y) noexcept {
+    return r.width > 0 && r.height > 0 && x >= r.x && x < r.x + r.width &&
+           y >= r.y && y < r.y + r.height;
+}
+
+std::wstring build_popout_caption(const core::NoteRecord* rec) {
+    if (rec == nullptr) {
+        return L"Pin Notes";
+    }
+    std::wstring caption;
+    if (auto conv = platform::utf8_to_wide(rec->title); conv.has_value() && !conv->empty()) {
+        caption = std::move(*conv);
+    } else {
+        caption = L"Pin Notes";
+    }
+    if (rec->sync.dirty) {
+        caption += L" *";
+    }
+    if (rec->sync.missing) {
+        caption += L" [Missing]";
+    }
+    return caption;
+}
+
+}  // namespace
+
+PopOutWindow::PopOutWindow(AppCoordinator& coordinator)
+    : coordinator_(coordinator),
+      taskbar_created_msg_(::RegisterWindowMessageW(L"TaskbarCreated")) {
+    rebuild_gdi_resources(1.0f);
+}
+
+PopOutWindow::~PopOutWindow() noexcept {
+    destroy();
+}
+
+bool PopOutWindow::create(HINSTANCE instance,
+                          core::NoteId note_id,
+                          const core::PopOutWindowState* initial_state,
+                          bool show_window,
+                          int cmd_show) {
+    destroy();
+    if (note_id == core::kInvalidNoteId || coordinator_.store().find(note_id) == nullptr) {
+        return false;
+    }
+
+    instance_ = (instance != nullptr) ? instance : ::GetModuleHandleW(nullptr);
+    note_id_ = note_id;
+
+    HICON class_big = static_cast<HICON>(::LoadImageW(
+        instance_, MAKEINTRESOURCEW(IDI_PIN_NOTES), IMAGE_ICON,
+        ::GetSystemMetrics(SM_CXICON), ::GetSystemMetrics(SM_CYICON),
+        LR_DEFAULTCOLOR | LR_SHARED));
+    if (class_big == nullptr) {
+        class_big = ::LoadIconW(nullptr, IDI_APPLICATION);
+    }
+
+    HICON class_small = static_cast<HICON>(::LoadImageW(
+        instance_, MAKEINTRESOURCEW(IDI_PIN_NOTES), IMAGE_ICON,
+        ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR | LR_SHARED));
+    if (class_small == nullptr) {
+        class_small = class_big;
+    }
+    fallback_small_icon_ = class_small;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = &PopOutWindow::static_wnd_proc;
+    wc.hInstance = instance_;
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = class_big;
+    wc.hIconSm = class_small;
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kWindowClassName;
+
+    if (::RegisterClassExW(&wc) == 0 && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        note_id_ = core::kInvalidNoteId;
+        return false;
+    }
+
+    const core::PopOutWindowState defaults{};
+    const core::PopOutWindowState& state = (initial_state != nullptr) ? *initial_state : defaults;
+    const int init_w = std::max(kMinPopOutWidthDip, state.bounds.width);
+    const int init_h = std::max(kMinPopOutHeightDip, state.bounds.height);
+    const int init_x = state.bounds.x;
+    const int init_y = state.bounds.y;
+    last_bounds_ = core::WindowBounds{init_x, init_y, init_w, init_h};
+
+    cached_caption_ = build_popout_caption(coordinator_.store().find(note_id_));
+
+    // Strictly 0 ExStyle: NEVER WS_EX_ACCEPTFILES and NEVER DragAcceptFiles (PRODUCT_SPEC.md §2.3).
+    const DWORD style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU |
+                        WS_CLIPCHILDREN;
+    hwnd_ = ::CreateWindowExW(0, kWindowClassName, cached_caption_.c_str(), style, init_x, init_y,
+                              init_w, init_h, nullptr, nullptr, instance_, this);
+    if (hwnd_ == nullptr) {
+        note_id_ = core::kInvalidNoteId;
+        return false;
+    }
+
+    ::SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(class_big));
+    ::SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(class_small));
+
+    const float initial_scale = get_window_dpi_scale(hwnd_);
+    rebuild_gdi_resources(initial_scale);
+    reload_titlebar_icon(initial_scale);
+    ensure_dc_render_target();
+
+    if (!note_pane_.create(hwnd_, coordinator_.dwrite_factory(), &coordinator_.font_loader(),
+                           &coordinator_.theme(), initial_scale, kEditorControlId)) {
+        destroy();
+        return false;
+    }
+
+    NotePaneCallbacks pane_cbs{};
+    pane_cbs.on_edit_body = [this](core::NoteId id, std::string body) {
+        return coordinator_.edit_note_body(id, std::move(body));
+    };
+    pane_cbs.on_toggle_checkbox = [this](core::NoteId id, std::uint64_t expected_rev,
+                                         std::size_t mark_offset) {
+        (void)coordinator_.toggle_checkbox(id, expected_rev, mark_offset);
+    };
+    pane_cbs.on_reload_from_disk = [this](core::NoteId id) {
+        (void)coordinator_.reload_note_from_disk(id);
+    };
+    pane_cbs.on_keep_local_edits = [this](core::NoteId id) {
+        (void)coordinator_.keep_local_edits(id);
+    };
+    pane_cbs.on_open_hyperlink = [this](std::string_view href) {
+        (void)coordinator_.open_hyperlink(href);
+    };
+    pane_cbs.on_layout_changed = [this]() {
+        if (hwnd_ != nullptr) {
+            recompute_layout(true);
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    };
+    note_pane_.set_callbacks(std::move(pane_cbs));
+    note_pane_.set_chapters_collapsed(state.chapters_collapsed);
+
+    store_sub_id_ = coordinator_.store().subscribe([this](const core::NoteEvent& ev) {
+        handle_store_event(ev);
+    });
+
+    note_pane_.bind_note(coordinator_.store(), note_id_);
+    layer_manager_.set_hwnd(hwnd_);
+    refresh_watcher_banner();
+    recompute_layout(false);
+
+    if (show_window) {
+        ::ShowWindow(hwnd_, cmd_show);
+        ::UpdateWindow(hwnd_);
+        layer_manager_.set_visible(::IsWindowVisible(hwnd_) != FALSE);
+        (void)layer_manager_.apply_mode(state.layer);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    } else {
+        layer_manager_.set_visible(false);
+        (void)layer_manager_.apply_mode(state.layer);
+    }
+
+    return true;
+}
+
+void PopOutWindow::destroy() noexcept {
+    DispatchGuard guard(*this);
+    if (store_sub_id_ != core::kInvalidSubscriptionId) {
+        coordinator_.store().unsubscribe(store_sub_id_);
+        store_sub_id_ = core::kInvalidSubscriptionId;
+    }
+    note_pane_.destroy();
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+        last_bounds_ = capture_normal_window_bounds(hwnd_);
+        ::DestroyWindow(hwnd_);
+    }
+    hwnd_ = nullptr;
+    dc_rt_.reset();
+    release_back_buffer();
+}
+
+void PopOutWindow::focus_existing() {
+    if (hwnd_ == nullptr || ::IsWindow(hwnd_) == FALSE) {
+        return;
+    }
+    // Keep intentionally hidden test windows invisible.
+    if (::IsWindowVisible(hwnd_) == FALSE) {
+        return;
+    }
+
+    const bool is_desktop_pinned =
+        (layer_manager_.requested_layer() == core::LayerMode::DesktopPinned);
+    if (is_desktop_pinned) {
+        if (::IsIconic(hwnd_) != FALSE) {
+            if (!layer_manager_.desktop_attached()) {
+                (void)layer_manager_.apply_mode(core::LayerMode::DesktopPinned);
+            }
+            ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+            ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+        return;
+    }
+
+    if (::IsIconic(hwnd_) != FALSE) {
+        ::ShowWindow(hwnd_, SW_RESTORE);
+    }
+    ::SetForegroundWindow(hwnd_);
+}
+
+bool PopOutWindow::shows_chapters_panel() const noexcept {
+    return note_pane_.shows_chapters_panel(coordinator_.store());
+}
+
+void PopOutWindow::refresh_watcher_banner() {
+    const platform::FileWatcherStatus st = coordinator_.file_watcher().status();
+    if (st.skipped_over_cap_dirs > 0) {
+        note_pane_.set_watcher_warning(std::wstring(kDefaultWatcherCapWarningText));
+    } else if (st.failed_dirs > 0) {
+        note_pane_.set_watcher_warning(std::wstring(kDefaultWatcherOfflineWarningText));
+    } else {
+        note_pane_.set_watcher_warning({});
+    }
+}
+
+void PopOutWindow::set_dialog_hooks(PopOutDialogHooks hooks) {
+    dialog_hooks_ = std::move(hooks);
+}
+
+core::PopOutWindowState PopOutWindow::capture_window_state() const noexcept {
+    core::PopOutWindowState st{};
+    st.note_id = note_id_;
+    st.layer = layer_manager_.requested_layer();
+    st.bounds = (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE)
+                    ? capture_normal_window_bounds(hwnd_)
+                    : last_bounds_;
+    st.chapters_collapsed = note_pane_.chapters_collapsed();
+    return st;
+}
+
+void PopOutWindow::rebuild_gdi_resources(float dpi_scale) noexcept {
+    const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
+    const ThemePalette& pal = coordinator_.theme().palette;
+
+    brush_chrome_.reset(::CreateSolidBrush(pal.chrome_face));
+    brush_surface_.reset(::CreateSolidBrush(pal.surface));
+    pen_hi_.reset(::CreatePen(PS_SOLID, 1, pal.highlight));
+    pen_face_.reset(::CreatePen(PS_SOLID, 1, pal.chrome_face));
+    pen_sh_.reset(::CreatePen(PS_SOLID, 1, pal.shadow));
+    pen_dark_.reset(::CreatePen(PS_SOLID, 1, pal.dark_shadow));
+
+    const float ui_dip = coordinator_.theme().typography.ui_chrome_dip;
+    font_ui_ = coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_MEDIUM, false);
+    font_ui_bold_ = coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_BOLD, false);
+}
+
+void PopOutWindow::reload_titlebar_icon(float dpi_scale) noexcept {
+    const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
+    titlebar_icon_px_ = std::max(16, dip_to_px(16.0f, scale));
+    HICON loaded = static_cast<HICON>(::LoadImageW(
+        instance_, MAKEINTRESOURCEW(IDI_PIN_NOTES), IMAGE_ICON,
+        titlebar_icon_px_, titlebar_icon_px_, LR_DEFAULTCOLOR));
+    titlebar_icon_.reset(loaded);
+}
+
+void PopOutWindow::ensure_dc_render_target() noexcept {
+    if (!dc_rt_ && coordinator_.d2d_factory() != nullptr) {
+        dc_rt_ = create_dc_render_target(coordinator_.d2d_factory());
+    }
+}
+
+bool PopOutWindow::ensure_back_buffer(HDC ref_dc, int width, int height) noexcept {
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    if (!back_dc_) {
+        back_dc_.reset(::CreateCompatibleDC(ref_dc));
+        if (!back_dc_) {
+            return false;
+        }
+    }
+    if (back_dib_ && width <= back_width_ && height <= back_height_) {
+        return true;
+    }
+
+    if (back_old_bmp_ != nullptr) {
+        ::SelectObject(back_dc_.get(), back_old_bmp_);
+        back_old_bmp_ = nullptr;
+    }
+    back_dib_.reset();
+    back_width_ = 0;
+    back_height_ = 0;
+
+    const int cap_w = (width + 127) & ~127;
+    const int cap_h = (height + 127) & ~127;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = cap_w;
+    bmi.bmiHeader.biHeight = -cap_h;  // Top-down 32bpp BGRA DIB for Direct2D BindDC
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    back_dib_.reset(::CreateDIBSection(ref_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0));
+    if (!back_dib_ || bits == nullptr) {
+        back_dib_.reset();
+        return false;
+    }
+    HGDIOBJ prev = ::SelectObject(back_dc_.get(), back_dib_.get());
+    if (prev == nullptr || prev == HGDI_ERROR) {
+        back_dib_.reset();
+        return false;
+    }
+    back_old_bmp_ = prev;
+    back_width_ = cap_w;
+    back_height_ = cap_h;
+    return true;
+}
+
+void PopOutWindow::release_back_buffer() noexcept {
+    if (back_dc_ && back_old_bmp_ != nullptr) {
+        ::SelectObject(back_dc_.get(), back_old_bmp_);
+        back_old_bmp_ = nullptr;
+    }
+    back_dib_.reset();
+    back_dc_.reset();
+    back_width_ = 0;
+    back_height_ = 0;
+}
+
+void PopOutWindow::recompute_layout(bool defer_children) {
+    RECT cr{};
+    if (hwnd_ == nullptr || ::GetClientRect(hwnd_, &cr) == FALSE) {
+        return;
+    }
+    const int width = static_cast<int>(cr.right - cr.left);
+    const int height = static_cast<int>(cr.bottom - cr.top);
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    const float scale = get_window_dpi_scale(hwnd_);
+    const bool zoomed = (::IsZoomed(hwnd_) != FALSE);
+    const Win98ChromeMetrics cm = win98_chrome_metrics(zoomed);
+    const core::SizeDip client_dip{
+        static_cast<float>(width) / scale,
+        static_cast<float>(height) / scale,
+    };
+
+    const core::NoteFormat fmt = note_pane_.effective_format(coordinator_.store());
+    const core::ChaptersVisibility chap_vis = note_pane_.chapters_collapsed()
+                                                  ? core::ChaptersVisibility::Collapsed
+                                                  : core::ChaptersVisibility::Expanded;
+    const core::PopOutWindowLayout layout =
+        compute_win98_popout_layout(client_dip, fmt, chap_vis, zoomed);
+
+    // Title bar buttons.
+    const RECT title_rc = to_win_rect(layout.title_bar, scale);
+    const int title_top = static_cast<int>(title_rc.top);
+    const int title_h = static_cast<int>(title_rc.bottom - title_rc.top);
+    const int pad = std::max(2, dip_to_px(cm.button_pad_dip, scale));
+    const int btn_h = std::max(14, title_h - pad * 2);
+    const int sys_w = std::max(18, dip_to_px(18.0f, scale));
+    const int mode_w = std::max(48, dip_to_px(54.0f, scale));
+    const int gap = std::max(2, dip_to_px(2.0f, scale));
+    const int by = title_top + (title_h - btn_h) / 2;
+
+    int cursor_x = static_cast<int>(title_rc.right) - pad;
+    auto place_right = [&](TitleButtonId id, int w, const wchar_t* label, bool active) {
+        cursor_x -= w;
+        title_buttons_[static_cast<std::size_t>(id)] = TitleButton{
+            id,
+            core::RectPx{cursor_x, by, w, btn_h},
+            label,
+            active,
+        };
+        cursor_x -= gap;
+    };
+
+    const core::LayerMode req = layer_manager_.requested_layer();
+    place_right(TitleButtonId::Close, sys_w, L"X", false);
+    place_right(TitleButtonId::Maximize, sys_w, zoomed ? L"\u25A3" : L"\u25A1", false);
+    place_right(TitleButtonId::Minimize, sys_w, L"_", false);
+
+    cursor_x -= dip_to_px(6.0f, scale);
+    place_right(TitleButtonId::LayerDesktop, mode_w + dip_to_px(6.0f, scale), L"Desktop",
+                req == core::LayerMode::DesktopPinned);
+    place_right(TitleButtonId::LayerTop, mode_w - dip_to_px(12.0f, scale), L"Top",
+                req == core::LayerMode::AlwaysOnTop);
+    place_right(TitleButtonId::LayerNormal, mode_w, L"Normal", req == core::LayerMode::Normal);
+
+    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
+        interactive_caption_rects_[i] = title_buttons_[i].rect;
+    }
+
+    HDWP hdwp = defer_children ? ::BeginDeferWindowPos(1) : nullptr;
+    hdwp = note_pane_.update_layout(coordinator_.store(), layout.middle_panel,
+                                    layout.chapters_panel, layout.show_chapters_panel, scale, hdwp);
+    if (hdwp != nullptr) {
+        ::EndDeferWindowPos(hdwp);
+    }
+}
+
+void PopOutWindow::update_window_title() noexcept {
+    if (hwnd_ == nullptr || ::IsWindow(hwnd_) == FALSE) {
+        return;
+    }
+    std::wstring next_caption = build_popout_caption(coordinator_.store().find(note_id_));
+    if (next_caption != cached_caption_) {
+        cached_caption_ = std::move(next_caption);
+        ::SetWindowTextW(hwnd_, cached_caption_.c_str());
+    }
+}
+
+void PopOutWindow::handle_store_event(const core::NoteEvent& ev) {
+    DispatchGuard guard(*this);
+    if (ev.note_id != note_id_) {
+        return;
+    }
+
+    if (ev.kind == core::NoteEventKind::NoteDeleted ||
+        ev.kind == core::NoteEventKind::NoteClosed) {
+        destroy();
+        return;
+    }
+
+    note_pane_.on_note_store_event(coordinator_.store(), ev);
+    if (note_pane_.note_id() == core::kInvalidNoteId) {
+        destroy();
+        return;
+    }
+
+    update_window_title();
+    if (hwnd_ != nullptr) {
+        if (ev.kind != core::NoteEventKind::NoteContentChanged) {
+            recompute_layout(true);
+        }
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void PopOutWindow::paint_title_bar(HDC dc,
+                                   const core::PopOutWindowLayout& layout,
+                                   float scale) const noexcept {
+    const ThemePalette& pal = coordinator_.theme().palette;
+    const RECT title_rc = to_win_rect(layout.title_bar, scale);
+    fill_horizontal_gradient(dc, title_rc,
+                             active_ ? pal.title_active_left : pal.title_inactive_left,
+                             active_ ? pal.title_active_right : pal.title_inactive_right);
+
+    const int title_h = static_cast<int>(title_rc.bottom - title_rc.top);
+    const int icon_draw_px = (title_h > 2) ? std::min(title_h - 2, titlebar_icon_px_) : 0;
+    const int icon_x = title_rc.left + dip_to_px(3.0f, scale);
+    const int icon_y = title_rc.top + (title_h - icon_draw_px) / 2;
+    HICON draw_icon = titlebar_icon_ ? titlebar_icon_.get() : fallback_small_icon_;
+    if (draw_icon != nullptr && icon_draw_px > 0) {
+        ::DrawIconEx(dc, icon_x, icon_y, draw_icon, icon_draw_px, icon_draw_px, 0, nullptr,
+                     DI_NORMAL);
+    }
+
+    HGDIOBJ old_font = ::SelectObject(dc, font_ui_bold_.get());
+    ::SetBkMode(dc, TRANSPARENT);
+    ::SetTextColor(dc, active_ ? pal.title_text : pal.title_inactive_text);
+
+    RECT text_rc = title_rc;
+    text_rc.left = icon_x + ((draw_icon != nullptr && icon_draw_px > 0)
+                                 ? (icon_draw_px + dip_to_px(5.0f, scale))
+                                 : dip_to_px(4.0f, scale));
+    text_rc.right = std::max<LONG>(
+        text_rc.left,
+        static_cast<LONG>(title_buttons_[static_cast<std::size_t>(TitleButtonId::LayerNormal)].rect.x -
+                          dip_to_px(6.0f, scale)));
+    if (text_rc.right > text_rc.left) {
+        ::DrawTextW(dc, cached_caption_.c_str(), static_cast<int>(cached_caption_.size()),
+                    &text_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    ::SelectObject(dc, font_ui_.get());
+    ::SetTextColor(dc, pal.text_primary);
+    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
+        const TitleButton& btn = title_buttons_[i];
+        const RECT brc = to_win_rect(btn.rect);
+        const bool is_pressed = (pressed_title_button_ == static_cast<int>(i)) || btn.active;
+        ::FillRect(dc, &brc, brush_chrome_.get());
+        draw_bevel(dc, brc, is_pressed, pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
+                   pen_dark_.get());
+        RECT lrc = brc;
+        if (is_pressed) {
+            ::OffsetRect(&lrc, 1, 1);
+        }
+        ::DrawTextW(dc, btn.label, -1, &lrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    ::SelectObject(dc, old_font);
+}
+
+void PopOutWindow::paint_to_dc(HDC target_dc) {
+    RECT cr{};
+    if (hwnd_ == nullptr || target_dc == nullptr || ::GetClientRect(hwnd_, &cr) == FALSE) {
+        return;
+    }
+    const int width = static_cast<int>(cr.right - cr.left);
+    const int height = static_cast<int>(cr.bottom - cr.top);
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    const bool use_back = ensure_back_buffer(target_dc, width, height);
+    HDC dc = use_back ? back_dc_.get() : target_dc;
+
+    const float scale = get_window_dpi_scale(hwnd_);
+    const bool zoomed = (::IsZoomed(hwnd_) != FALSE);
+    const core::SizeDip client_dip{
+        static_cast<float>(width) / scale,
+        static_cast<float>(height) / scale,
+    };
+    const core::NoteFormat fmt = note_pane_.effective_format(coordinator_.store());
+    const core::ChaptersVisibility chap_vis = note_pane_.chapters_collapsed()
+                                                  ? core::ChaptersVisibility::Collapsed
+                                                  : core::ChaptersVisibility::Expanded;
+    const core::PopOutWindowLayout layout =
+        compute_win98_popout_layout(client_dip, fmt, chap_vis, zoomed);
+
+    // 1. Base Win98 #D4D0C8 chrome fill.
+    ::FillRect(dc, &cr, brush_chrome_.get());
+
+    // 2. Title bar + icon + Layer Mode & system buttons.
+    paint_title_bar(dc, layout, scale);
+
+    // 3. Embedded NotePaneView (Middle Panel + .md-only Chapters Panel).
+    ensure_dc_render_target();
+    HRESULT d2d_hr = note_pane_.paint(dc, dc_rt_.get(), coordinator_.store());
+    if (d2d_hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+        dc_rt_.reset();
+        ensure_dc_render_target();
+        (void)note_pane_.paint(dc, dc_rt_.get(), coordinator_.store());
+    }
+
+    // 4. Outer 2px raised 3D Win98 window frame when not maximized.
+    if (!zoomed) {
+        draw_bevel(dc, cr, false, pen_hi_.get(), pen_face_.get(), pen_sh_.get(), pen_dark_.get());
+    }
+
+    if (use_back) {
+        ::BitBlt(target_dc, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+    }
+}
+
+int PopOutWindow::hit_title_button(int x_px, int y_px) const noexcept {
+    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
+        if (contains_px(title_buttons_[i].rect, x_px, y_px)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void PopOutWindow::trigger_title_button(TitleButtonId id) {
+    if (hwnd_ == nullptr) {
+        return;
+    }
+    switch (id) {
+        case TitleButtonId::LayerNormal:
+            (void)layer_manager_.apply_mode(core::LayerMode::Normal);
+            break;
+        case TitleButtonId::LayerTop:
+            (void)layer_manager_.apply_mode(core::LayerMode::AlwaysOnTop);
+            break;
+        case TitleButtonId::LayerDesktop:
+            (void)layer_manager_.apply_mode(core::LayerMode::DesktopPinned);
+            break;
+        case TitleButtonId::Minimize:
+            ::ShowWindow(hwnd_, SW_MINIMIZE);
+            break;
+        case TitleButtonId::Maximize:
+            ::ShowWindow(hwnd_, ::IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+            break;
+        case TitleButtonId::Close:
+            ::PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+            return;
+        case TitleButtonId::Count:
+            break;
+    }
+    recompute_layout(true);
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void PopOutWindow::request_close() {
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+        ::DestroyWindow(hwnd_);
+    }
+}
+
+bool PopOutWindow::action_save_note() {
+    const SaveDialogCallbacks callbacks{&dialog_hooks_.prompt_confirm_yes_no,
+                                        &dialog_hooks_.pick_save_file};
+    return execute_save_note_action(hwnd_, coordinator_, note_id_, callbacks);
+}
+
+bool PopOutWindow::action_save_note_as() {
+    const SaveDialogCallbacks callbacks{&dialog_hooks_.prompt_confirm_yes_no,
+                                        &dialog_hooks_.pick_save_file};
+    return execute_save_note_as_action(hwnd_, coordinator_, note_id_, callbacks);
+}
+
+bool PopOutWindow::translate_shortcut_message(const MSG& msg) {
+    if (hwnd_ == nullptr || msg.message != WM_KEYDOWN) {
+        return false;
+    }
+    if (msg.hwnd != hwnd_ && ::IsChild(hwnd_, msg.hwnd) == FALSE) {
+        return false;
+    }
+    auto query_key = [&](int vk) -> SHORT {
+        return dialog_hooks_.get_key_state ? dialog_hooks_.get_key_state(vk) : ::GetKeyState(vk);
+    };
+    const bool ctrl = (query_key(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (query_key(VK_SHIFT) & 0x8000) != 0;
+    const bool alt = (query_key(VK_MENU) & 0x8000) != 0;
+    if (!ctrl || alt) {
+        return false;
+    }
+    const bool is_repeat = (static_cast<std::uintptr_t>(msg.lParam) & (std::uintptr_t{1} << 30)) != 0;
+    if (is_repeat) {
+        return false;
+    }
+    return handle_shortcut(msg.wParam, ctrl, shift);
+}
+
+bool PopOutWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
+    DispatchGuard guard(*this);
+    if (!ctrl || hwnd_ == nullptr) {
+        return false;
+    }
+    if (!shift) {
+        switch (vk) {
+            case 'S':
+                (void)action_save_note();
+                return true;
+            case 'W':
+                request_close();
+                return true;
+            case 'E':
+                note_pane_.toggle_edit_mode(coordinator_.store());
+                if (hwnd_ != nullptr) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return true;
+            case VK_OEM_5:  // Ctrl+\ toggles Chapters Panel on .md notes only.
+                note_pane_.toggle_chapters_collapsed(coordinator_.store());
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    if (vk == 'S') {
+        (void)action_save_note_as();
+        return true;
+    }
+    if (vk == 'L') {
+        (void)layer_manager_.cycle_mode();
+        recompute_layout(true);
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return true;
+    }
+    return false;
+}
+
+LRESULT CALLBACK PopOutWindow::static_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    PopOutWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+        self = static_cast<PopOutWindow*>(cs->lpCreateParams);
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        if (self != nullptr) {
+            self->hwnd_ = hwnd;
+            self->layer_manager_.set_hwnd(hwnd);
+        }
+    } else {
+        self = reinterpret_cast<PopOutWindow*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (self != nullptr) {
+        DispatchGuard guard(*self);
+        const LRESULT res = self->wnd_proc(hwnd, msg, wparam, lparam);
+        if (msg == WM_NCDESTROY) {
+            ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
+        return res;
+    }
+    return ::DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (taskbar_created_msg_ != 0 && msg == taskbar_created_msg_) {
+        (void)layer_manager_.on_explorer_restarted();
+        recompute_layout(true);
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_CLOSE:
+            // Close destroys ONLY this Pop-Out window (never deletes note or closes MainWindow).
+            ::DestroyWindow(hwnd);
+            return 0;
+
+        case WM_COMMAND:
+            if (note_pane_.handle_command(wparam, lparam)) {
+                return 0;
+            }
+            break;
+
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = reinterpret_cast<HDC>(wparam);
+            ::SetTextColor(hdc, coordinator_.theme().palette.text_primary);
+            ::SetBkColor(hdc, coordinator_.theme().palette.surface);
+            return reinterpret_cast<LRESULT>(brush_surface_.get());
+        }
+
+        case WM_NCCALCSIZE:
+            return handle_nc_calc_size(hwnd, wparam, lparam);
+
+        case WM_NCHITTEST: {
+            const bool zoomed = (::IsZoomed(hwnd) != FALSE);
+            const Win98ChromeMetrics cm = win98_chrome_metrics(zoomed);
+            core::ChromeHitConfig cfg{};
+            cfg.resize_border_dip = kResizeBorderDip;
+            cfg.caption_height_dip = cm.caption_height_dip;
+            cfg.dpi_scale = get_window_dpi_scale(hwnd);
+            cfg.maximized = zoomed;
+            return handle_nc_hit_test(hwnd, lparam, cfg, interactive_caption_rects_);
+        }
+
+        case WM_DPICHANGED: {
+            if (lparam == 0) {
+                return 0;
+            }
+            const UINT new_dpi = HIWORD(wparam);
+            const float new_scale = (new_dpi != 0u) ? (static_cast<float>(new_dpi) / 96.0f)
+                                                    : get_window_dpi_scale(hwnd);
+            rebuild_gdi_resources(new_scale);
+            reload_titlebar_icon(new_scale);
+            note_pane_.set_dpi_scale(new_scale);
+            handle_dpi_changed(hwnd, lparam);
+            recompute_layout(true);
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_WINDOWPOSCHANGING:
+            layer_manager_.handle_window_pos_changing(reinterpret_cast<WINDOWPOS*>(lparam));
+            return ::DefWindowProcW(hwnd, msg, wparam, lparam);
+
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+            if (mmi != nullptr) {
+                const float scale = get_window_dpi_scale(hwnd);
+                mmi->ptMinTrackSize.x = dip_to_px(static_cast<float>(kMinPopOutWidthDip), scale);
+                mmi->ptMinTrackSize.y = dip_to_px(static_cast<float>(kMinPopOutHeightDip), scale);
+
+                HMONITOR mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (mon != nullptr && ::GetMonitorInfoW(mon, &mi) != FALSE) {
+                    mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                    mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                    mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                    mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+                }
+            }
+            return 0;
+        }
+
+        case WM_SIZE:
+            if (wparam == SIZE_MINIMIZED) {
+                return 0;
+            }
+            recompute_layout(true);
+            ::RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+            return 0;
+
+        case WM_EXITSIZEMOVE: {
+            RECT cr{};
+            if (back_dib_ && ::GetClientRect(hwnd, &cr) != FALSE) {
+                const int cw = static_cast<int>(cr.right - cr.left);
+                const int ch = static_cast<int>(cr.bottom - cr.top);
+                if (back_width_ - cw > 256 || back_height_ - ch > 256) {
+                    release_back_buffer();
+                }
+            }
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_ACTIVATE:
+            active_ = (LOWORD(wparam) != WA_INACTIVE);
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lparam) == HTCLIENT) {
+                POINT pt{};
+                if (::GetCursorPos(&pt) != FALSE && ::ScreenToClient(hwnd, &pt) != FALSE) {
+                    if (note_pane_.wants_hand_cursor(coordinator_.store(), pt.x, pt.y)) {
+                        ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+            }
+            break;
+
+        case WM_LBUTTONDOWN: {
+            const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+            const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            pressed_title_button_ = hit_title_button(x, y);
+            if (pressed_title_button_ >= 0) {
+                ::SetCapture(hwnd);
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (note_pane_.handle_lbutton_down(coordinator_.store(), x, y)) {
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_MOUSEMOVE: {
+            const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+            const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            if (note_pane_.handle_mouse_move(coordinator_.store(), x, y)) {
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_LBUTTONUP: {
+            const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+            const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            if (pressed_title_button_ >= 0) {
+                const int idx = pressed_title_button_;
+                pressed_title_button_ = -1;
+                ::ReleaseCapture();
+                if (hit_title_button(x, y) == idx) {
+                    trigger_title_button(title_buttons_[static_cast<std::size_t>(idx)].id);
+                } else {
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (note_pane_.handle_lbutton_up(coordinator_.store(), x, y)) {
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_MOUSEWHEEL: {
+            POINT pt{static_cast<int>(static_cast<short>(LOWORD(lparam))),
+                     static_cast<int>(static_cast<short>(HIWORD(lparam)))};
+            ::ScreenToClient(hwnd, &pt);
+            const int delta = GET_WHEEL_DELTA_WPARAM(wparam);
+            if (note_pane_.handle_mouse_wheel(coordinator_.store(), pt.x, pt.y, delta)) {
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_CAPTURECHANGED:
+            pressed_title_button_ = -1;
+            note_pane_.handle_capture_changed();
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = ::BeginPaint(hwnd, &ps);
+            paint_to_dc(dc);
+            ::EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_DESTROY: {
+            last_bounds_ = capture_normal_window_bounds(hwnd);
+            if (store_sub_id_ != core::kInvalidSubscriptionId) {
+                coordinator_.store().unsubscribe(store_sub_id_);
+                store_sub_id_ = core::kInvalidSubscriptionId;
+            }
+            note_pane_.destroy();
+            layer_manager_.set_visible(false);
+            hwnd_ = nullptr;
+            const core::NoteId closed_id = note_id_;
+            // Moves ownership into coordinator's retired graveyard (never deletes `this` inline).
+            coordinator_.notify_popout_destroyed(closed_id, this);
+            return 0;
+        }
+
+        default:
+            break;
+    }
+
+    return ::DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+}  // namespace pin_notes::ui

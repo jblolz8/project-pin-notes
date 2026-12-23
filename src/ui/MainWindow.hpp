@@ -195,6 +195,7 @@ private:
     UINT single_instance_wakeup_msg_ = 0;
     bool active_ = true;
     bool allow_quit_ = false;
+    bool quit_state_cached_ = false;
     int pressed_title_button_ = -1;
     bool pressed_file_btn_ = false;
     bool pressed_new_btn_ = false;

@@ -27,12 +27,14 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace pin_notes::ui {
 
 class MainWindow;
+class PopOutWindow;
 
 enum class OpenFileStatus {
     Ok,
@@ -147,7 +149,27 @@ public:
     bool is_run_on_startup_enabled() const;
     bool toggle_run_on_startup(HWND parent_hwnd);
 
-    // Slice 3.5 Pop-Out Note Window extension point (flat callbacks, zero virtuals).
+    // Pop-Out Note Window lifecycle, multi-window shortcut routing & session integration.
+    PopOutWindow* open_or_focus_popout(core::NoteId id,
+                                       const core::PopOutWindowState* initial_state = nullptr,
+                                       bool show_window = true);
+    bool close_popout_for_note(core::NoteId id);
+    std::size_t restore_pending_popouts(HINSTANCE instance = nullptr, bool show_windows = true);
+    void prepare_for_quit();
+    void close_all_popouts();
+    bool translate_shortcut_message(const MSG& msg);
+    void notify_popout_destroyed(core::NoteId id, PopOutWindow* popout);
+    void reap_retired_popouts() noexcept;
+    void refresh_popout_watcher_banners();
+
+    PopOutWindow* find_popout(core::NoteId id) const noexcept;
+    std::size_t popout_count() const noexcept { return popouts_.size(); }
+    std::size_t retired_popout_count() const noexcept { return retired_popouts_.size(); }
+
+    void register_main_window(MainWindow* win) noexcept;
+    void unregister_main_window(MainWindow* win) noexcept;
+
+    // Optional Pop-Out hook overrides (retained for test/extension seams).
     void set_popout_hooks(
         std::function<void(core::NoteId)> on_open_or_focus_popout,
         std::function<void(core::NoteId)> on_close_popout_for_note,
@@ -188,6 +210,9 @@ private:
     static std::string resolve_canonical_key_for_path(std::string_view utf8_path,
                                                       std::wstring_view wide_path);
     void ensure_valid_active_note() noexcept;
+    void erase_pending_popout_state(core::NoteId id) noexcept;
+    void erase_popout_order(core::NoteId id) noexcept;
+    std::vector<core::PopOutWindowState> collect_live_popout_states() const;
 
     CoordinatorServices services_{};
     core::NoteStore store_{};
@@ -199,7 +224,17 @@ private:
     platform::UniqueComPtr<ID2D1Factory> d2d_factory_{};
     platform::UniqueComPtr<IDWriteFactory> dwrite_factory_{};
     FontLoader font_loader_{};
+    HINSTANCE instance_ = nullptr;
     std::unique_ptr<MainWindow> main_window_{};
+    MainWindow* registered_main_window_ = nullptr;
+
+    std::unordered_map<core::NoteId, std::unique_ptr<PopOutWindow>> popouts_;
+    std::vector<core::NoteId> popout_order_{};
+    std::vector<std::unique_ptr<PopOutWindow>> retired_popouts_;
+    std::vector<core::PopOutWindowState> cached_popout_states_{};
+    bool popouts_cached_for_quit_ = false;
+    bool quit_manifest_saved_ = false;
+    int suppress_popout_manifest_save_depth_ = 0;
 
     core::NoteId active_note_id_ = core::kInvalidNoteId;
     core::MainWindowState loaded_main_window_state_{};

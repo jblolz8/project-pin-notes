@@ -1112,7 +1112,7 @@ core::NoteFormat NotePaneView::effective_format(const core::NoteStore& store) co
 }
 
 bool NotePaneView::shows_chapters_panel(const core::NoteStore& store) const noexcept {
-    return store.find(note_id_) != nullptr &&
+    return show_chapters_panel_ && store.find(note_id_) != nullptr &&
            effective_format(store) == core::NoteFormat::Markdown && !chapters_collapsed_;
 }
 

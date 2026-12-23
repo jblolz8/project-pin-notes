@@ -6,6 +6,7 @@
 #include "platform/Utf8Win32.hpp"
 #include "ui/MainWindow.hpp"
 #include "ui/MarkdownRenderer.hpp"
+#include "ui/PopOutWindow.hpp"
 
 #include <algorithm>
 #include <unordered_set>
@@ -14,6 +15,14 @@
 namespace pin_notes::ui {
 
 namespace {
+
+struct ScopedSuppressManifestSave {
+    int& depth;
+    explicit ScopedSuppressManifestSave(int& d) noexcept : depth(d) { ++depth; }
+    ~ScopedSuppressManifestSave() noexcept { --depth; }
+    ScopedSuppressManifestSave(const ScopedSuppressManifestSave&) = delete;
+    ScopedSuppressManifestSave& operator=(const ScopedSuppressManifestSave&) = delete;
+};
 
 void push_warning(std::vector<std::string>* out, std::string msg) {
     if (out != nullptr) {
@@ -83,7 +92,9 @@ AppCoordinator::AppCoordinator(CoordinatorServices services) : services_(std::mo
 AppCoordinator::~AppCoordinator() noexcept {
     file_watcher_.stop();
     tray_controller_.shutdown();
+    close_all_popouts();
     main_window_.reset();
+    reap_retired_popouts();
     font_loader_.unload();
 }
 
@@ -110,6 +121,7 @@ bool AppCoordinator::init_graphics() {
 }
 
 int AppCoordinator::run(HINSTANCE instance, int cmd_show, UINT single_instance_wakeup_msg) {
+    instance_ = (instance != nullptr) ? instance : ::GetModuleHandleW(nullptr);
     if (!init_graphics()) {
         return 1;
     }
@@ -119,7 +131,7 @@ int AppCoordinator::run(HINSTANCE instance, int cmd_show, UINT single_instance_w
     main_window_ = std::make_unique<MainWindow>(*this);
     const bool start_visible =
         loaded_main_window_state_.visible || !services_.enable_tray;
-    if (!main_window_->create(instance, single_instance_wakeup_msg, start_visible, cmd_show)) {
+    if (!main_window_->create(instance_, single_instance_wakeup_msg, start_visible, cmd_show)) {
         main_window_.reset();
         return 1;
     }
@@ -130,19 +142,30 @@ int AppCoordinator::run(HINSTANCE instance, int cmd_show, UINT single_instance_w
         main_window_->refresh_watcher_banner();
     }
 
+    (void)restore_pending_popouts(instance_, true);
+
     MSG msg{};
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (main_window_ && main_window_->translate_shortcut_message(msg)) {
+        if (translate_shortcut_message(msg)) {
+            reap_retired_popouts();
             continue;
         }
         ::TranslateMessage(&msg);
         ::DispatchMessageW(&msg);
+        reap_retired_popouts();
     }
 
-    (void)save_session_manifest();
+    if (!popouts_cached_for_quit_) {
+        prepare_for_quit();
+    }
+    if (!quit_manifest_saved_) {
+        (void)save_session_manifest();
+    }
     file_watcher_.stop();
     tray_controller_.shutdown();
+    close_all_popouts();
     main_window_.reset();
+    reap_retired_popouts();
     return static_cast<int>(msg.wParam);
 }
 
@@ -183,6 +206,10 @@ void AppCoordinator::ensure_valid_active_note() noexcept {
 void AppCoordinator::hydrate_session_notes(const core::SessionSnapshot& snapshot,
                                            std::vector<std::string>* warnings_out,
                                            bool persist_default_note) {
+    close_all_popouts();
+    popouts_cached_for_quit_ = false;
+    quit_manifest_saved_ = false;
+    cached_popout_states_.clear();
     loaded_main_window_state_ = snapshot.main_window;
 
     std::vector<core::NoteRecord> restored_notes;
@@ -308,8 +335,10 @@ void AppCoordinator::hydrate_session_notes(const core::SessionSnapshot& snapshot
     ensure_valid_active_note();
 
     pending_popout_states_.clear();
+    std::unordered_set<core::NoteId> seen_popout_ids;
     for (const core::PopOutWindowState& p : snapshot.popouts) {
-        if (store_.find(p.note_id) != nullptr) {
+        if (p.note_id != core::kInvalidNoteId && store_.find(p.note_id) != nullptr &&
+            seen_popout_ids.insert(p.note_id).second) {
             pending_popout_states_.push_back(p);
         }
     }
@@ -368,20 +397,23 @@ core::SessionSnapshot AppCoordinator::build_session_snapshot() const {
         }
     }
 
-    if (main_window_ && main_window_->hwnd() != nullptr) {
-        snap.main_window = main_window_->capture_window_state();
+    MainWindow* active_mw = main_window_ ? main_window_.get() : registered_main_window_;
+    if (active_mw != nullptr && active_mw->hwnd() != nullptr) {
+        snap.main_window = active_mw->capture_window_state();
     } else {
         snap.main_window = loaded_main_window_state_;
     }
 
     if (collect_popout_states_) {
         snap.popouts = collect_popout_states_();
-    } else {
-        for (const core::PopOutWindowState& p : pending_popout_states_) {
+    } else if (popouts_cached_for_quit_) {
+        for (const core::PopOutWindowState& p : cached_popout_states_) {
             if (store_.find(p.note_id) != nullptr) {
                 snap.popouts.push_back(p);
             }
         }
+    } else {
+        snap.popouts = collect_live_popout_states();
     }
     return snap;
 }
@@ -391,7 +423,12 @@ core::SessionSaveResult AppCoordinator::save_session_manifest() {
         return core::SessionSaveResult{false, core::SessionSaveError::MissingCallback,
                                        "SessionIO unavailable"};
     }
-    return core::save_session(services_.session_io, build_session_snapshot());
+    const core::SessionSaveResult res =
+        core::save_session(services_.session_io, build_session_snapshot());
+    if (popouts_cached_for_quit_ && res.ok) {
+        quit_manifest_saved_ = true;
+    }
+    return res;
 }
 
 core::NoteId AppCoordinator::create_temporary_note() {
@@ -421,15 +458,16 @@ bool AppCoordinator::delete_temporary_note(core::NoteId id) {
     if (active_note_id_ == id) {
         active_note_id_ = find_fallback_note_id(store_, id);
     }
-    if (!store_.delete_temporary_note(id)) {
-        active_note_id_ = prev_active;
-        return false;
-    }
-    if (has_valid_session_io(services_.session_io)) {
-        (void)core::delete_temp_note_file(services_.session_io, id);
-    }
-    if (on_close_popout_for_note_) {
-        on_close_popout_for_note_(id);
+    {
+        ScopedSuppressManifestSave suppress(suppress_popout_manifest_save_depth_);
+        if (!store_.delete_temporary_note(id)) {
+            active_note_id_ = prev_active;
+            return false;
+        }
+        if (has_valid_session_io(services_.session_io)) {
+            (void)core::delete_temp_note_file(services_.session_io, id);
+        }
+        (void)close_popout_for_note(id);
     }
     ensure_valid_active_note();
     (void)save_session_manifest();
@@ -497,12 +535,13 @@ bool AppCoordinator::close_opened_note(core::NoteId id) {
     if (active_note_id_ == id) {
         active_note_id_ = find_fallback_note_id(store_, id);
     }
-    if (!store_.close_opened_note(id)) {
-        active_note_id_ = prev_active;
-        return false;
-    }
-    if (on_close_popout_for_note_) {
-        on_close_popout_for_note_(id);
+    {
+        ScopedSuppressManifestSave suppress(suppress_popout_manifest_save_depth_);
+        if (!store_.close_opened_note(id)) {
+            active_note_id_ = prev_active;
+            return false;
+        }
+        (void)close_popout_for_note(id);
     }
     ensure_valid_active_note();
     sync_file_watcher();
@@ -642,19 +681,22 @@ SaveAsOutcome AppCoordinator::save_note_as(core::NoteId id, std::string_view des
         active_note_id_ = id;
     }
 
-    const core::SaveAsCommitResult commit =
-        store_.commit_save_as(id, dest_abs_path_utf8, resolved_key);
-    if (!commit.ok) {
-        active_note_id_ = prev_active;
-        return SaveAsOutcome{false, commit, "NoteStore commit_save_as failed"};
-    }
+    core::SaveAsCommitResult commit{};
+    {
+        ScopedSuppressManifestSave suppress(suppress_popout_manifest_save_depth_);
+        commit = store_.commit_save_as(id, dest_abs_path_utf8, resolved_key);
+        if (!commit.ok) {
+            active_note_id_ = prev_active;
+            return SaveAsOutcome{false, commit, "NoteStore commit_save_as failed"};
+        }
 
-    if (commit.obsolete_temp_file_id != core::kInvalidNoteId &&
-        has_valid_session_io(services_.session_io)) {
-        (void)core::delete_temp_note_file(services_.session_io, commit.obsolete_temp_file_id);
-    }
-    if (commit.evicted_id != core::kInvalidNoteId && on_close_popout_for_note_) {
-        on_close_popout_for_note_(commit.evicted_id);
+        if (commit.obsolete_temp_file_id != core::kInvalidNoteId &&
+            has_valid_session_io(services_.session_io)) {
+            (void)core::delete_temp_note_file(services_.session_io, commit.obsolete_temp_file_id);
+        }
+        if (commit.evicted_id != core::kInvalidNoteId) {
+            (void)close_popout_for_note(commit.evicted_id);
+        }
     }
     if (active_note_id_ == commit.evicted_id) {
         active_note_id_ = commit.surviving_id;
@@ -799,6 +841,260 @@ bool AppCoordinator::toggle_run_on_startup(HWND parent_hwnd) {
     return true;
 }
 
+void AppCoordinator::erase_pending_popout_state(core::NoteId id) noexcept {
+    pending_popout_states_.erase(
+        std::remove_if(pending_popout_states_.begin(), pending_popout_states_.end(),
+                       [id](const core::PopOutWindowState& s) { return s.note_id == id; }),
+        pending_popout_states_.end());
+}
+
+void AppCoordinator::erase_popout_order(core::NoteId id) noexcept {
+    popout_order_.erase(std::remove(popout_order_.begin(), popout_order_.end(), id),
+                        popout_order_.end());
+}
+
+std::vector<core::PopOutWindowState> AppCoordinator::collect_live_popout_states() const {
+    std::vector<core::PopOutWindowState> states;
+    std::unordered_set<core::NoteId> seen;
+    states.reserve(popout_order_.size() + pending_popout_states_.size());
+
+    for (core::NoteId id : popout_order_) {
+        const auto it = popouts_.find(id);
+        if (it == popouts_.end() || !it->second || it->second->hwnd() == nullptr) {
+            continue;
+        }
+        if (store_.find(id) == nullptr || !seen.insert(id).second) {
+            continue;
+        }
+        states.push_back(it->second->capture_window_state());
+    }
+
+    for (const core::PopOutWindowState& p : pending_popout_states_) {
+        if (p.note_id == core::kInvalidNoteId || store_.find(p.note_id) == nullptr) {
+            continue;
+        }
+        if (seen.insert(p.note_id).second) {
+            states.push_back(p);
+        }
+    }
+    return states;
+}
+
+PopOutWindow* AppCoordinator::open_or_focus_popout(core::NoteId id,
+                                                   const core::PopOutWindowState* initial_state,
+                                                   bool show_window) {
+    if (id == core::kInvalidNoteId || store_.find(id) == nullptr) {
+        return nullptr;
+    }
+    if ((!d2d_factory_ || !dwrite_factory_) && !init_graphics()) {
+        return nullptr;
+    }
+
+    reap_retired_popouts();
+
+    if (const auto it = popouts_.find(id); it != popouts_.end()) {
+        if (it->second && it->second->hwnd() != nullptr && ::IsWindow(it->second->hwnd()) != FALSE) {
+            it->second->focus_existing();
+            return it->second.get();
+        }
+        if (it->second) {
+            retired_popouts_.push_back(std::move(it->second));
+        }
+        popouts_.erase(it);
+        erase_popout_order(id);
+        reap_retired_popouts();
+    }
+
+    auto popout = std::make_unique<PopOutWindow>(*this);
+    const HINSTANCE inst = (instance_ != nullptr) ? instance_ : ::GetModuleHandleW(nullptr);
+    if (!popout->create(inst, id, initial_state, show_window)) {
+        return nullptr;
+    }
+
+    popouts_cached_for_quit_ = false;
+    quit_manifest_saved_ = false;
+    cached_popout_states_.clear();
+    erase_pending_popout_state(id);
+
+    PopOutWindow* raw = popout.get();
+    popouts_.emplace(id, std::move(popout));
+    popout_order_.push_back(id);
+
+    if (suppress_popout_manifest_save_depth_ == 0) {
+        (void)save_session_manifest();
+    }
+    return raw;
+}
+
+bool AppCoordinator::close_popout_for_note(core::NoteId id) {
+    erase_pending_popout_state(id);
+    cached_popout_states_.erase(
+        std::remove_if(cached_popout_states_.begin(), cached_popout_states_.end(),
+                       [id](const core::PopOutWindowState& s) { return s.note_id == id; }),
+        cached_popout_states_.end());
+    if (on_close_popout_for_note_) {
+        on_close_popout_for_note_(id);
+    }
+
+    const auto it = popouts_.find(id);
+    if (it == popouts_.end()) {
+        reap_retired_popouts();
+        return false;
+    }
+
+    std::unique_ptr<PopOutWindow> victim = std::move(it->second);
+    popouts_.erase(it);
+    erase_popout_order(id);
+
+    if (victim) {
+        PopOutWindow* raw = victim.get();
+        retired_popouts_.push_back(std::move(victim));
+        raw->destroy();
+    }
+    reap_retired_popouts();
+
+    if (suppress_popout_manifest_save_depth_ == 0) {
+        (void)save_session_manifest();
+    }
+    return true;
+}
+
+std::size_t AppCoordinator::restore_pending_popouts(HINSTANCE instance, bool show_windows) {
+    if (instance != nullptr) {
+        instance_ = instance;
+    }
+
+    std::vector<core::PopOutWindowState> to_restore = std::move(pending_popout_states_);
+    pending_popout_states_.clear();
+    popouts_cached_for_quit_ = false;
+    quit_manifest_saved_ = false;
+    cached_popout_states_.clear();
+
+    ScopedSuppressManifestSave suppress(suppress_popout_manifest_save_depth_);
+    std::unordered_set<core::NoteId> seen;
+    std::size_t restored_count = 0;
+
+    for (const core::PopOutWindowState& st : to_restore) {
+        if (st.note_id == core::kInvalidNoteId || store_.find(st.note_id) == nullptr) {
+            continue;
+        }
+        if (!seen.insert(st.note_id).second) {
+            continue;
+        }
+        if (popouts_.find(st.note_id) != popouts_.end()) {
+            continue;
+        }
+        if (open_or_focus_popout(st.note_id, &st, show_windows) != nullptr) {
+            ++restored_count;
+        }
+    }
+    return restored_count;
+}
+
+void AppCoordinator::prepare_for_quit() {
+    cached_popout_states_ = collect_live_popout_states();
+    popouts_cached_for_quit_ = true;
+    quit_manifest_saved_ = false;
+    close_all_popouts();
+}
+
+void AppCoordinator::close_all_popouts() {
+    ScopedSuppressManifestSave suppress(suppress_popout_manifest_save_depth_);
+    std::vector<PopOutWindow*> to_destroy;
+    to_destroy.reserve(popouts_.size());
+    for (auto& [id, ptr] : popouts_) {
+        if (ptr) {
+            to_destroy.push_back(ptr.get());
+            retired_popouts_.push_back(std::move(ptr));
+        }
+    }
+    popouts_.clear();
+    popout_order_.clear();
+
+    for (PopOutWindow* raw : to_destroy) {
+        raw->destroy();
+    }
+    reap_retired_popouts();
+}
+
+bool AppCoordinator::translate_shortcut_message(const MSG& msg) {
+    if (msg.hwnd == nullptr || msg.message != WM_KEYDOWN) {
+        return false;
+    }
+    HWND root = ::GetAncestor(msg.hwnd, GA_ROOT);
+    if (root == nullptr) {
+        root = msg.hwnd;
+    }
+
+    MainWindow* active_mw = main_window_ ? main_window_.get() : registered_main_window_;
+    if (active_mw != nullptr && active_mw->hwnd() != nullptr && root == active_mw->hwnd()) {
+        const bool handled = active_mw->translate_shortcut_message(msg);
+        reap_retired_popouts();
+        return handled;
+    }
+
+    for (const auto& [id, ptr] : popouts_) {
+        if (ptr && ptr->hwnd() == root) {
+            PopOutWindow* target = ptr.get();
+            const bool handled = target->translate_shortcut_message(msg);
+            reap_retired_popouts();
+            return handled;
+        }
+    }
+    return false;
+}
+
+void AppCoordinator::notify_popout_destroyed(core::NoteId id, PopOutWindow* popout) {
+    const auto it = popouts_.find(id);
+    if (it == popouts_.end() || it->second.get() != popout) {
+        return;
+    }
+
+    // Transfer ownership to retired_popouts_ without deleting while wnd_proc is on the stack.
+    retired_popouts_.push_back(std::move(it->second));
+    popouts_.erase(it);
+    erase_popout_order(id);
+
+    if (suppress_popout_manifest_save_depth_ == 0) {
+        (void)save_session_manifest();
+    }
+}
+
+void AppCoordinator::reap_retired_popouts() noexcept {
+    retired_popouts_.erase(
+        std::remove_if(retired_popouts_.begin(), retired_popouts_.end(),
+                       [](const std::unique_ptr<PopOutWindow>& p) {
+                           return !p || !p->is_in_dispatch();
+                       }),
+        retired_popouts_.end());
+}
+
+void AppCoordinator::refresh_popout_watcher_banners() {
+    for (const auto& [id, ptr] : popouts_) {
+        if (ptr && ptr->hwnd() != nullptr) {
+            ptr->refresh_watcher_banner();
+        }
+    }
+}
+
+PopOutWindow* AppCoordinator::find_popout(core::NoteId id) const noexcept {
+    const auto it = popouts_.find(id);
+    if (it == popouts_.end()) {
+        return nullptr;
+    }
+    return it->second.get();
+}
+
+void AppCoordinator::register_main_window(MainWindow* win) noexcept {
+    registered_main_window_ = win;
+}
+
+void AppCoordinator::unregister_main_window(MainWindow* win) noexcept {
+    if (registered_main_window_ == win) {
+        registered_main_window_ = nullptr;
+    }
+}
+
 void AppCoordinator::set_popout_hooks(
     std::function<void(core::NoteId)> on_open_or_focus_popout,
     std::function<void(core::NoteId)> on_close_popout_for_note,
@@ -809,9 +1105,14 @@ void AppCoordinator::set_popout_hooks(
 }
 
 void AppCoordinator::request_open_or_focus_popout(core::NoteId id) {
-    if (on_open_or_focus_popout_ && id != core::kInvalidNoteId) {
-        on_open_or_focus_popout_(id);
+    if (id == core::kInvalidNoteId) {
+        return;
     }
+    if (on_open_or_focus_popout_) {
+        on_open_or_focus_popout_(id);
+        return;
+    }
+    (void)open_or_focus_popout(id, nullptr, true);
 }
 
 void AppCoordinator::set_active_note_id(core::NoteId id) noexcept {
