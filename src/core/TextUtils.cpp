@@ -337,7 +337,7 @@ std::uint64_t fnv1a_64(std::string_view data) noexcept {
 }
 
 bool patch_task_checkbox(std::string& bom_free_body, std::size_t mark_offset) noexcept {
-    if (mark_offset == 0 || mark_offset + 1 >= bom_free_body.size()) {
+    if (bom_free_body.size() < 3 || mark_offset == 0 || mark_offset >= bom_free_body.size() - 1) {
         return false;
     }
     if (bom_free_body[mark_offset - 1] != '[' || bom_free_body[mark_offset + 1] != ']') {
