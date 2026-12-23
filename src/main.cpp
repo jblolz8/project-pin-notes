@@ -1,5 +1,9 @@
 #include "core/LayoutModel.hpp"
 #include "core/NoteTypes.hpp"
+#include "platform/FileWatcher.hpp"
+#include "platform/SingleInstance.hpp"
+#include "platform/StartupRegistry.hpp"
+#include "platform/TrayController.hpp"
 #include "platform/Win32Handles.hpp"
 #include "platform/WindowLayerManager.hpp"
 #include "ui/BorderlessChrome.hpp"
@@ -29,6 +33,7 @@ constexpr int kTitleBarDip = 32;
 constexpr int kResizeBorderDip = 6;
 constexpr int kMinWindowWidthDip = 360;
 constexpr int kMinWindowHeightDip = 240;
+constexpr UINT_PTR kFileWatcherDebounceTimerId = 1;
 
 // Classic Win98 100%-opaque palette tokens (PRODUCT_SPEC.md §2.1).
 constexpr COLORREF kColorChrome = RGB(192, 192, 192);       // #C0C0C0
@@ -125,8 +130,9 @@ const wchar_t* layer_mode_name(LayerMode mode) noexcept {
 
 class Stage2LiveShell {
 public:
-    Stage2LiveShell()
+    explicit Stage2LiveShell(UINT single_instance_wakeup_msg)
         : taskbar_created_msg_(::RegisterWindowMessageW(L"TaskbarCreated")),
+          single_instance_wakeup_msg_(single_instance_wakeup_msg),
           brush_chrome_(::CreateSolidBrush(kColorChrome)),
           brush_title_active_(::CreateSolidBrush(kColorTitleActive)),
           brush_title_inactive_(::CreateSolidBrush(kColorTitleInactive)),
@@ -160,6 +166,8 @@ public:
         }
 
         layer_manager_.set_hwnd(hwnd_);
+        tray_controller_.init(hwnd_, kDefaultTrayCallbackMessage, wc.hIcon, L"Pin Notes");
+        file_watcher_.start(hwnd_, kDefaultFileWatcherNotifyMessage);
         rebuild_fonts();
         recompute_buttons();
 
@@ -401,9 +409,12 @@ private:
             L"Normal Bounds:   x=%d, y=%d, w=%d, h=%d\n"
             L"Maximized:       %ls\n"
             L"Client Size:     %d x %d px\n"
+            L"Tray Active:     %ls\n"
+            L"FileWatcher:     %ls (last batch: %zu)\n"
             L"----------------------------------------\n"
             L"Controls:\n"
             L" - Title bar buttons: Normal / Top / Desktop\n"
+            L" - Close (X) hides to System Tray; Quit via Tray menu\n"
             L" - Hotkey: Ctrl+Shift+L cycles Layer Mode\n"
             L" - Drag title bar, resize all 8 edges/corners\n"
             L" - Test Win+D in Desktop mode & Aero Snap",
@@ -413,7 +424,10 @@ private:
             static_cast<double>(scale), dpi_int,
             norm.x, norm.y, norm.width, norm.height,
             (::IsZoomed(hwnd_) != FALSE) ? L"true" : L"false",
-            width, height);
+            width, height,
+            tray_controller_.is_active() ? L"true" : L"false",
+            file_watcher_.is_running() ? L"running" : L"stopped",
+            last_watcher_batch_count_);
 
         if (written > 0) {
             ::SelectObject(dc, font_body_.get());
@@ -436,15 +450,122 @@ private:
         }
     }
 
+    void restore_or_focus_main_window() {
+        if (hwnd_ == nullptr || ::IsWindow(hwnd_) == FALSE) {
+            return;
+        }
+
+        const bool is_desktop_pinned = (layer_manager_.requested_layer() == LayerMode::DesktopPinned);
+        const bool is_hidden = (::IsWindowVisible(hwnd_) == FALSE) || !layer_manager_.visible();
+
+        if (is_hidden) {
+            layer_manager_.set_visible(true);
+            if (is_desktop_pinned) {
+                const int show_cmd =
+                    (::IsZoomed(hwnd_) != FALSE) ? SW_SHOWNA : SW_SHOWNOACTIVATE;
+                if (!layer_manager_.desktop_attached()) {
+                    layer_manager_.apply_mode(LayerMode::DesktopPinned);
+                }
+                ::ShowWindow(hwnd_, show_cmd);
+                ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            } else {
+                ::ShowWindow(hwnd_, ::IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
+                ::SetForegroundWindow(hwnd_);
+            }
+            recompute_buttons();
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        // Already visible: NEVER demote a visible Desktop-Pinned Main Window (PRODUCT_SPEC.md §3.2).
+        if (!is_desktop_pinned) {
+            if (::IsIconic(hwnd_) != FALSE) {
+                ::ShowWindow(hwnd_, SW_RESTORE);
+            }
+            ::SetForegroundWindow(hwnd_);
+        }
+    }
+
     LRESULT wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         if (taskbar_created_msg_ != 0 && msg == taskbar_created_msg_) {
             layer_manager_.on_explorer_restarted();
+            tray_controller_.on_taskbar_created();
             recompute_buttons();
             ::InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
 
+        if (single_instance_wakeup_msg_ != 0 && msg == single_instance_wakeup_msg_) {
+            restore_or_focus_main_window();
+            return 0;
+        }
+
+        if (tray_controller_.is_active() && tray_controller_.callback_message() != 0 &&
+            msg == tray_controller_.callback_message()) {
+            const TrayCallbackResult cb = TrayController::classify_tray_callback(lparam);
+            if (cb == TrayCallbackResult::OpenRequested) {
+                restore_or_focus_main_window();
+            } else if (cb == TrayCallbackResult::ContextMenuRequested) {
+                const bool startup_enabled = is_run_on_startup_enabled();
+                const TrayMenuAction action =
+                    tray_controller_.show_context_menu(hwnd, startup_enabled);
+                switch (action) {
+                    case TrayMenuAction::Open:
+                        restore_or_focus_main_window();
+                        break;
+                    case TrayMenuAction::ToggleRunOnStartup: {
+                        const std::wstring exe_path = get_current_exe_path();
+                        if (set_run_on_startup(!startup_enabled, exe_path)) {
+                            ::InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                        break;
+                    }
+                    case TrayMenuAction::Quit:
+                        allow_quit_ = true;
+                        ::DestroyWindow(hwnd);
+                        break;
+                    case TrayMenuAction::None:
+                        break;
+                }
+            }
+            return 0;
+        }
+
+        if (file_watcher_.is_running() && file_watcher_.notify_message() != 0 &&
+            msg == file_watcher_.notify_message()) {
+            ::SetTimer(hwnd, kFileWatcherDebounceTimerId, kDefaultFileWatcherDebounceMs, nullptr);
+            return 0;
+        }
+
         switch (msg) {
+            case WM_CLOSE:
+                if (!allow_quit_) {
+                    if (!tray_controller_.is_active()) {
+                        tray_controller_.on_taskbar_created();
+                    }
+                    if (tray_controller_.is_active()) {
+                        // Close-to-tray: hide Main Window into Tray-Resident State (PRODUCT_SPEC.md §3.2).
+                        layer_manager_.set_visible(false);
+                        ::ShowWindow(hwnd, SW_HIDE);
+                        return 0;
+                    }
+                }
+                ::DestroyWindow(hwnd);
+                return 0;
+
+            case WM_TIMER:
+                if (wparam == kFileWatcherDebounceTimerId) {
+                    ::KillTimer(hwnd, kFileWatcherDebounceTimerId);
+                    const auto dirty_keys = file_watcher_.drain_dirty_keys();
+                    last_watcher_batch_count_ = dirty_keys.size();
+                    if (!dirty_keys.empty()) {
+                        ::InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+                break;
+
             case WM_NCCALCSIZE:
                 return handle_nc_calc_size(hwnd, wparam, lparam);
 
@@ -564,6 +685,9 @@ private:
             }
 
             case WM_DESTROY:
+                ::KillTimer(hwnd, kFileWatcherDebounceTimerId);
+                file_watcher_.stop();
+                tray_controller_.shutdown();
                 layer_manager_.set_visible(false);
                 ::PostQuitMessage(0);
                 return 0;
@@ -577,9 +701,14 @@ private:
 
     HWND hwnd_ = nullptr;
     UINT taskbar_created_msg_ = 0;
+    UINT single_instance_wakeup_msg_ = 0;
     bool active_ = true;
+    bool allow_quit_ = false;
     int pressed_button_ = -1;
+    std::size_t last_watcher_batch_count_ = 0;
     WindowLayerManager layer_manager_{nullptr, false};
+    TrayController tray_controller_{};
+    FileWatcher file_watcher_{};
     std::array<TitleButton, static_cast<std::size_t>(TitleButtonId::Count)> buttons_{};
     std::array<RectPx, static_cast<std::size_t>(TitleButtonId::Count)> interactive_rects_{};
 
@@ -601,7 +730,13 @@ private:
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
-    Stage2LiveShell shell{};
+    SingleInstance single_instance{};
+    if (!single_instance.acquire()) {
+        single_instance.notify_existing_instance(kWindowClassName);
+        return 0;
+    }
+
+    Stage2LiveShell shell{single_instance.wakeup_msg()};
     if (!shell.create(hInstance, nCmdShow)) {
         return 1;
     }
