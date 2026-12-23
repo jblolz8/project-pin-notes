@@ -1,0 +1,6 @@
+#ifndef PIN_NOTES_RESOURCE_H
+#define PIN_NOTES_RESOURCE_H
+
+#define IDI_PIN_NOTES 101
+
+#endif  // PIN_NOTES_RESOURCE_H

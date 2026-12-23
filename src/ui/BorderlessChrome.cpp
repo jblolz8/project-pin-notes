@@ -34,8 +34,8 @@ LRESULT chrome_hit_zone_to_win32(core::ChromeHitZone zone) noexcept {
 }
 
 LRESULT handle_nc_calc_size(HWND hwnd, WPARAM wparam, LPARAM lparam) noexcept {
-    if (wparam == TRUE && lparam != 0) {
-        if (hwnd != nullptr && ::IsWindow(hwnd) != FALSE && ::IsZoomed(hwnd) != FALSE) {
+    if (wparam == TRUE && lparam != 0 && hwnd != nullptr && ::IsWindow(hwnd) != FALSE) {
+        if (::IsZoomed(hwnd) != FALSE) {
             auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
             HMONITOR mon = ::MonitorFromRect(&params->rgrc[0], MONITOR_DEFAULTTONEAREST);
             MONITORINFO mi{};
@@ -44,7 +44,7 @@ LRESULT handle_nc_calc_size(HWND hwnd, WPARAM wparam, LPARAM lparam) noexcept {
                 params->rgrc[0] = mi.rcWork;
             }
         }
-        return 0;
+        return static_cast<LRESULT>(WVR_REDRAW);
     }
     return 0;
 }

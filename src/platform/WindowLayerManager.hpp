@@ -51,7 +51,8 @@ public:
     // Re-resolves the desktop shell owner and re-attaches iff requested_layer() == DesktopPinned.
     bool on_explorer_restarted();
 
-    // Clamps WM_WINDOWPOSCHANGING to HWND_BOTTOM while desktop-attached outside style refreshes.
+    // While desktop-attached outside style refreshes, preserves SWP_NOZORDER moves untouched
+    // and vetoes non-HWND_BOTTOM raises via SWP_NOZORDER | SWP_NOOWNERZORDER.
     void handle_window_pos_changing(WINDOWPOS* pos) const noexcept;
 
     core::LayerMode requested_layer() const noexcept;

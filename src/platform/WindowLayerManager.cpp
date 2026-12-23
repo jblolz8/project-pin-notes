@@ -100,10 +100,19 @@ bool WindowLayerManager::on_explorer_restarted() {
 }
 
 void WindowLayerManager::handle_window_pos_changing(WINDOWPOS* pos) const noexcept {
-    if (pos != nullptr && hwnd_ != nullptr && controller_.should_clamp_to_bottom() &&
-        !in_style_refresh_) {
-        pos->hwndInsertAfter = HWND_BOTTOM;
-        pos->flags &= ~static_cast<UINT>(SWP_NOZORDER);
+    if (pos == nullptr || hwnd_ == nullptr || !controller_.should_clamp_to_bottom() ||
+        in_style_refresh_) {
+        return;
+    }
+    // Pure moves, resizes, and DPI shifts carry SWP_NOZORDER; leave them untouched to avoid
+    // 100+ Hz Z-order thrashing during Desktop-Pinned drags.
+    if ((pos->flags & static_cast<UINT>(SWP_NOZORDER)) != 0) {
+        return;
+    }
+    // Veto external/click raises (e.g., HWND_TOP / HWND_TOPMOST) without forcing HWND_BOTTOM so
+    // sibling bottom-layer desktop apps are not repeatedly fought.
+    if (pos->hwndInsertAfter != HWND_BOTTOM) {
+        pos->flags |= static_cast<UINT>(SWP_NOZORDER | SWP_NOOWNERZORDER);
     }
 }
 
@@ -178,16 +187,17 @@ bool WindowLayerManager::apply_desktop_pinned(bool is_visible) {
 
     if ((old_ex & static_cast<LONG_PTR>(WS_EX_TOPMOST)) != 0) {
         ::SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
-                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
     ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
-                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED |
+                       SWP_NOOWNERZORDER);
 
     if (should_bracket) {
         ::ShowWindow(hwnd_, restore_cmd);
         ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
-                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
     return true;

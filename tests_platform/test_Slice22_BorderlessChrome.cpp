@@ -113,6 +113,127 @@ int scale_dip_clamped(int dip, float dpi_scale, int clamp_max) noexcept {
     return static_cast<int>(std::clamp(scaled, 1L, static_cast<long>(clamp_max)));
 }
 
+constexpr wchar_t kNcCalcSpyClassName[] = L"PinNotesSlice22ChromeNcCalcSpyClass";
+
+struct NcCalcSpyState {
+    int calc_true_calls = 0;
+    int wvr_redraw_count = 0;
+    int non_wvr_count = 0;
+    LRESULT last_ret = 0;
+    RECT last_out_rgrc0{};
+    bool last_rgrc1_preserved = true;
+    bool last_rgrc2_preserved = true;
+
+    void reset() noexcept {
+        *this = NcCalcSpyState{};
+    }
+};
+
+LRESULT CALLBACK nc_calc_spy_wnd_proc(HWND hwnd,
+                                      UINT msg,
+                                      WPARAM wparam,
+                                      LPARAM lparam) noexcept {
+    if (msg == WM_NCCALCSIZE) {
+        auto* state = reinterpret_cast<NcCalcSpyState*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (wparam == TRUE && lparam != 0) {
+            const auto* params = reinterpret_cast<const NCCALCSIZE_PARAMS*>(lparam);
+            const RECT saved_rgrc1 = params->rgrc[1];
+            const RECT saved_rgrc2 = params->rgrc[2];
+            const LRESULT ret = handle_nc_calc_size(hwnd, wparam, lparam);
+            if (state != nullptr) {
+                ++state->calc_true_calls;
+                if (ret == static_cast<LRESULT>(WVR_REDRAW)) {
+                    ++state->wvr_redraw_count;
+                } else {
+                    ++state->non_wvr_count;
+                }
+                state->last_ret = ret;
+                state->last_out_rgrc0 = params->rgrc[0];
+                state->last_rgrc1_preserved = rects_equal(params->rgrc[1], saved_rgrc1);
+                state->last_rgrc2_preserved = rects_equal(params->rgrc[2], saved_rgrc2);
+            }
+            return ret;
+        }
+        if (wparam == FALSE) {
+            return handle_nc_calc_size(hwnd, wparam, lparam);
+        }
+    }
+    return ::DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+bool ensure_nc_calc_spy_class_registered() noexcept {
+    static const bool registered = []() noexcept {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &nc_calc_spy_wnd_proc;
+        wc.hInstance = ::GetModuleHandleW(nullptr);
+        wc.lpszClassName = kNcCalcSpyClassName;
+        if (::RegisterClassExW(&wc) != 0) {
+            return true;
+        }
+        return ::GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    }();
+    return registered;
+}
+
+class ScopedNcCalcSpyWindow {
+public:
+    ScopedNcCalcSpyWindow(int x, int y, int width, int height, DWORD style = WS_POPUP) noexcept {
+        if (!ensure_nc_calc_spy_class_registered()) {
+            return;
+        }
+        hwnd_ = ::CreateWindowExW(
+            0,
+            kNcCalcSpyClassName,
+            L"",
+            style & ~static_cast<DWORD>(WS_VISIBLE),
+            x,
+            y,
+            width,
+            height,
+            nullptr,
+            nullptr,
+            ::GetModuleHandleW(nullptr),
+            nullptr);
+        if (hwnd_ != nullptr) {
+            ::SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state_));
+        }
+    }
+
+    ~ScopedNcCalcSpyWindow() {
+        destroy();
+    }
+
+    ScopedNcCalcSpyWindow(const ScopedNcCalcSpyWindow&) = delete;
+    ScopedNcCalcSpyWindow& operator=(const ScopedNcCalcSpyWindow&) = delete;
+    ScopedNcCalcSpyWindow(ScopedNcCalcSpyWindow&&) = delete;
+    ScopedNcCalcSpyWindow& operator=(ScopedNcCalcSpyWindow&&) = delete;
+
+    HWND hwnd() const noexcept {
+        return hwnd_;
+    }
+
+    NcCalcSpyState& spy() noexcept {
+        return state_;
+    }
+
+    const NcCalcSpyState& spy() const noexcept {
+        return state_;
+    }
+
+    void destroy() noexcept {
+        if (hwnd_ != nullptr) {
+            ::SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
+            ::DestroyWindow(hwnd_);
+            hwnd_ = nullptr;
+        }
+    }
+
+private:
+    NcCalcSpyState state_{};
+    HWND hwnd_ = nullptr;
+};
+
 }  // namespace
 
 TEST(BorderlessChrome,
@@ -168,7 +289,7 @@ TEST(BorderlessChrome,
     };
     const LRESULT calc_ret =
         handle_nc_calc_size(win.hwnd(), TRUE, reinterpret_cast<LPARAM>(&params));
-    CHECK_EQ(calc_ret, static_cast<LRESULT>(0));
+    CHECK_EQ(calc_ret, static_cast<LRESULT>(WVR_REDRAW));
     CHECK_EQ(params.rgrc[0].left, mi.rcWork.left);
     CHECK_EQ(params.rgrc[0].top, mi.rcWork.top);
     CHECK_EQ(params.rgrc[0].right, mi.rcWork.right);
@@ -639,7 +760,7 @@ TEST(BorderlessChrome, HandleNcCalcSize_MaximizedUsesMonitorFromProposedRect) {
         params.rgrc[0] = probes[i].proposed;
         const LRESULT ret =
             handle_nc_calc_size(win.hwnd(), TRUE, reinterpret_cast<LPARAM>(&params));
-        CHECK_EQ(ret, static_cast<LRESULT>(0));
+        CHECK_EQ(ret, static_cast<LRESULT>(WVR_REDRAW));
         CHECK_EQ(params.rgrc[0].left, probes[i].expected_work.left);
         CHECK_EQ(params.rgrc[0].top, probes[i].expected_work.top);
         CHECK_EQ(params.rgrc[0].right, probes[i].expected_work.right);
@@ -723,4 +844,375 @@ TEST(BorderlessChrome, CaptureNormalWindowBounds_MinimizedHiddenWindowReturnsRcN
     CHECK(bounds.x != -32000);
     CHECK(bounds.width > 200);
     CHECK_EQ(::IsWindowVisible(win.hwnd()), FALSE);
+}
+
+TEST(BorderlessChrome, HandleNcCalcSize_ReturnsWvrRedrawForLiveHwndAndZeroForInvalidOrFalse) {
+    // Live restored HWND: wparam == TRUE returns WVR_REDRAW without altering rgrc[0].
+    ScopedHiddenWindow win{150, 130, 500, 360, WS_POPUP | WS_THICKFRAME};
+    REQUIRE(win.hwnd() != nullptr);
+    REQUIRE(::IsWindowVisible(win.hwnd()) == FALSE);
+    REQUIRE(::IsZoomed(win.hwnd()) == FALSE);
+
+    NCCALCSIZE_PARAMS live_params{};
+    live_params.rgrc[0] = RECT{150L, 130L, 650L, 490L};
+    CHECK_EQ(handle_nc_calc_size(win.hwnd(), TRUE, reinterpret_cast<LPARAM>(&live_params)),
+             static_cast<LRESULT>(WVR_REDRAW));
+    CHECK_EQ(live_params.rgrc[0].left, 150L);
+    CHECK_EQ(live_params.rgrc[0].top, 130L);
+    CHECK_EQ(live_params.rgrc[0].right, 650L);
+    CHECK_EQ(live_params.rgrc[0].bottom, 490L);
+
+    // wparam == FALSE and null lparam / null HWND / dead HWND must return 0.
+    RECT raw_rect{10L, 20L, 300L, 400L};
+    CHECK_EQ(handle_nc_calc_size(win.hwnd(), FALSE, reinterpret_cast<LPARAM>(&raw_rect)),
+             static_cast<LRESULT>(0));
+    CHECK(rects_equal(raw_rect, RECT{10L, 20L, 300L, 400L}));
+    CHECK_EQ(handle_nc_calc_size(win.hwnd(), TRUE, 0), static_cast<LRESULT>(0));
+    CHECK_EQ(handle_nc_calc_size(nullptr, TRUE, reinterpret_cast<LPARAM>(&live_params)),
+             static_cast<LRESULT>(0));
+
+    // Live maximized HWND must also return 0 (never WVR_REDRAW) for wparam == FALSE or lparam == 0.
+    ScopedHiddenWindow max_win{40, 40, 800, 600,
+                               WS_POPUP | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MAXIMIZE};
+    REQUIRE(max_win.hwnd() != nullptr);
+    REQUIRE(::IsZoomed(max_win.hwnd()) != FALSE);
+    REQUIRE(::IsWindowVisible(max_win.hwnd()) == FALSE);
+    RECT max_raw_rect{15L, 25L, 415L, 325L};
+    CHECK_EQ(handle_nc_calc_size(max_win.hwnd(), FALSE, reinterpret_cast<LPARAM>(&max_raw_rect)),
+             static_cast<LRESULT>(0));
+    CHECK(rects_equal(max_raw_rect, RECT{15L, 25L, 415L, 325L}));
+    CHECK_EQ(handle_nc_calc_size(max_win.hwnd(), TRUE, 0), static_cast<LRESULT>(0));
+
+    ScopedHiddenWindow doomed{100, 100, 300, 200};
+    REQUIRE(doomed.hwnd() != nullptr);
+    const HWND dead_hwnd = doomed.hwnd();
+    doomed.destroy();
+    REQUIRE(::IsWindow(dead_hwnd) == FALSE);
+
+    NCCALCSIZE_PARAMS dead_params{};
+    dead_params.rgrc[0] = RECT{7L, 8L, 107L, 208L};
+    CHECK_EQ(handle_nc_calc_size(dead_hwnd, TRUE, reinterpret_cast<LPARAM>(&dead_params)),
+             static_cast<LRESULT>(0));
+    CHECK_EQ(dead_params.rgrc[0].left, 7L);
+    CHECK_EQ(dead_params.rgrc[0].top, 8L);
+    CHECK_EQ(dead_params.rgrc[0].right, 107L);
+    CHECK_EQ(dead_params.rgrc[0].bottom, 208L);
+}
+
+TEST(BorderlessChrome,
+     HandleNcCalcSize_DegenerateMaximizedRectsSecondarySentinelsAndMinimizedState) {
+    // Sub-case A: maximized hidden window with degenerate rgrc[0] probes and untouched sentinels.
+    ScopedHiddenWindow win{40, 40, 800, 600,
+                           WS_POPUP | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MAXIMIZE};
+    REQUIRE(win.hwnd() != nullptr);
+    REQUIRE(::IsZoomed(win.hwnd()) != FALSE);
+    REQUIRE(::IsWindowVisible(win.hwnd()) == FALSE);
+
+    HMONITOR mon = ::MonitorFromWindow(win.hwnd(), MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    REQUIRE(mon != nullptr);
+    REQUIRE(::GetMonitorInfoW(mon, &mi) != FALSE);
+
+    const std::array<RECT, 4> probes = {{
+        RECT{mi.rcMonitor.left - 8L, mi.rcMonitor.top - 8L,
+             mi.rcMonitor.right + 8L, mi.rcMonitor.bottom + 8L},
+        RECT{0L, 0L, 0L, 0L},
+        RECT{600L, 500L, 100L, 50L},
+        RECT{-32000L, -32000L, -31000L, -31200L},
+    }};
+    const RECT sentinel_rgrc1{11L, 22L, 333L, 444L};
+    const RECT sentinel_rgrc2{55L, 66L, 777L, 888L};
+
+    for (const RECT& probe : probes) {
+        HMONITOR probe_mon = ::MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi_expected{};
+        mi_expected.cbSize = sizeof(mi_expected);
+        REQUIRE(probe_mon != nullptr);
+        REQUIRE(::GetMonitorInfoW(probe_mon, &mi_expected) != FALSE);
+
+        WINDOWPOS wp_sentinel{};
+        wp_sentinel.x = 42;
+
+        NCCALCSIZE_PARAMS params{};
+        params.rgrc[0] = probe;
+        params.rgrc[1] = sentinel_rgrc1;
+        params.rgrc[2] = sentinel_rgrc2;
+        params.lppos = &wp_sentinel;
+
+        const LRESULT ret =
+            handle_nc_calc_size(win.hwnd(), TRUE, reinterpret_cast<LPARAM>(&params));
+        CHECK_EQ(ret, static_cast<LRESULT>(WVR_REDRAW));
+        CHECK(rects_equal(params.rgrc[0], mi_expected.rcWork));
+        CHECK(rects_equal(params.rgrc[1], sentinel_rgrc1));
+        CHECK(rects_equal(params.rgrc[2], sentinel_rgrc2));
+        CHECK(params.lppos == &wp_sentinel);
+        CHECK_EQ(wp_sentinel.x, 42);
+    }
+    CHECK_EQ(::IsWindowVisible(win.hwnd()), FALSE);
+
+    // Sub-case B: minimized/iconic hidden window must leave all three rgrc entries untouched.
+    ScopedHiddenWindow min_win{120, 110, 400, 300,
+                               WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MINIMIZE};
+    REQUIRE(min_win.hwnd() != nullptr);
+    REQUIRE(::IsIconic(min_win.hwnd()) != FALSE);
+    REQUIRE(::IsZoomed(min_win.hwnd()) == FALSE);
+
+    const RECT min_rgrc0{-32000L, -32000L, -31840L, -31972L};
+    NCCALCSIZE_PARAMS min_params{};
+    min_params.rgrc[0] = min_rgrc0;
+    min_params.rgrc[1] = sentinel_rgrc1;
+    min_params.rgrc[2] = sentinel_rgrc2;
+
+    const LRESULT min_ret =
+        handle_nc_calc_size(min_win.hwnd(), TRUE, reinterpret_cast<LPARAM>(&min_params));
+    CHECK_EQ(min_ret, static_cast<LRESULT>(WVR_REDRAW));
+    CHECK(rects_equal(min_params.rgrc[0], min_rgrc0));
+    CHECK(rects_equal(min_params.rgrc[1], sentinel_rgrc1));
+    CHECK(rects_equal(min_params.rgrc[2], sentinel_rgrc2));
+    CHECK_EQ(::IsWindowVisible(min_win.hwnd()), FALSE);
+}
+
+TEST(BorderlessChrome, LiveWndProcResizeMaximizeRestore_SyncsNcCalcSizeClientRectAndHitTest) {
+    // Arrange
+    ScopedNcCalcSpyWindow win{200, 180, 480, 320,
+                              WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
+                                  WS_SYSMENU};
+    REQUIRE(win.hwnd() != nullptr);
+    REQUIRE(::IsWindowVisible(win.hwnd()) == FALSE);
+
+    // Step 1: SWP_FRAMECHANGED produces a zero-border client rect matching GetWindowRect.
+    win.spy().reset();
+    REQUIRE(::SetWindowPos(win.hwnd(), nullptr, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                               SWP_FRAMECHANGED) != FALSE);
+    CHECK(win.spy().calc_true_calls >= 1);
+    CHECK_EQ(win.spy().non_wvr_count, 0);
+    CHECK_EQ(win.spy().wvr_redraw_count, win.spy().calc_true_calls);
+
+    RECT wr_step1{};
+    RECT cr_step1{};
+    REQUIRE(::GetWindowRect(win.hwnd(), &wr_step1) != FALSE);
+    REQUIRE(::GetClientRect(win.hwnd(), &cr_step1) != FALSE);
+    POINT client_tl{cr_step1.left, cr_step1.top};
+    POINT client_br{cr_step1.right, cr_step1.bottom};
+    REQUIRE(::ClientToScreen(win.hwnd(), &client_tl) != FALSE);
+    REQUIRE(::ClientToScreen(win.hwnd(), &client_br) != FALSE);
+    const RECT client_screen_step1{client_tl.x, client_tl.y, client_br.x, client_br.y};
+    CHECK(rects_equal(client_screen_step1, wr_step1));
+
+    // Step 2: Top-left origin-shifting resize crossing (0, 0).
+    win.spy().reset();
+    REQUIRE(::SetWindowPos(win.hwnd(), nullptr, -20, -15, 520, 415,
+                           SWP_NOZORDER | SWP_NOACTIVATE) != FALSE);
+    CHECK(win.spy().calc_true_calls >= 1);
+    CHECK_EQ(win.spy().non_wvr_count, 0);
+    CHECK(win.spy().last_rgrc1_preserved);
+    CHECK(win.spy().last_rgrc2_preserved);
+
+    RECT wr_resized{};
+    RECT cr_resized{};
+    REQUIRE(::GetWindowRect(win.hwnd(), &wr_resized) != FALSE);
+    REQUIRE(::GetClientRect(win.hwnd(), &cr_resized) != FALSE);
+    CHECK(rects_equal(wr_resized, RECT{-20L, -15L, 500L, 400L}));
+    CHECK(rects_equal(cr_resized, RECT{0L, 0L, 520L, 415L}));
+
+    POINT origin_pt{0, 0};
+    REQUIRE(::ClientToScreen(win.hwnd(), &origin_pt) != FALSE);
+    CHECK_EQ(origin_pt.x, -20L);
+    CHECK_EQ(origin_pt.y, -15L);
+
+    CHECK_EQ(handle_nc_hit_test(win.hwnd(), pack_screen_point(-20, -15),
+                                ChromeHitConfig{6, 32, 1.0f, false}),
+             static_cast<LRESULT>(HTTOPLEFT));
+
+    const WindowBounds norm_before_max = capture_normal_window_bounds(win.hwnd());
+
+    // Step 3: Live maximize with +/-8px overhang clamps client rect to monitor work area.
+    HMONITOR mon = ::MonitorFromWindow(win.hwnd(), MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    REQUIRE(mon != nullptr);
+    REQUIRE(::GetMonitorInfoW(mon, &mi) != FALSE);
+
+    win.spy().reset();
+    const LONG_PTR normal_style = ::GetWindowLongPtrW(win.hwnd(), GWL_STYLE);
+    ::SetWindowLongPtrW(win.hwnd(), GWL_STYLE, normal_style | WS_MAXIMIZE);
+    REQUIRE(::SetWindowPos(win.hwnd(), nullptr,
+                           static_cast<int>(mi.rcMonitor.left - 8L),
+                           static_cast<int>(mi.rcMonitor.top - 8L),
+                           static_cast<int>((mi.rcMonitor.right - mi.rcMonitor.left) + 16L),
+                           static_cast<int>((mi.rcMonitor.bottom - mi.rcMonitor.top) + 16L),
+                           SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) != FALSE);
+
+    CHECK(::IsZoomed(win.hwnd()) != FALSE);
+    CHECK(win.spy().calc_true_calls >= 1);
+    CHECK_EQ(win.spy().non_wvr_count, 0);
+    CHECK(rects_equal(win.spy().last_out_rgrc0, mi.rcWork));
+
+    const LONG work_w = mi.rcWork.right - mi.rcWork.left;
+    const LONG work_h = mi.rcWork.bottom - mi.rcWork.top;
+    RECT cr_max{};
+    REQUIRE(::GetClientRect(win.hwnd(), &cr_max) != FALSE);
+    CHECK_EQ(cr_max.right - cr_max.left, work_w);
+    CHECK_EQ(cr_max.bottom - cr_max.top, work_h);
+
+    POINT max_origin{0, 0};
+    REQUIRE(::ClientToScreen(win.hwnd(), &max_origin) != FALSE);
+    CHECK_EQ(max_origin.x, mi.rcWork.left);
+    CHECK_EQ(max_origin.y, mi.rcWork.top);
+
+    CHECK(capture_normal_window_bounds(win.hwnd()) == norm_before_max);
+
+    const RectPx close_btn{static_cast<int>(work_w) - 32, 4, 28, 24};
+    const std::array<RectPx, 1> buttons = {{close_btn}};
+    const ChromeHitConfig max_cfg{6, 32, 1.0f, true};
+
+    CHECK_EQ(handle_nc_hit_test(win.hwnd(),
+                                pack_screen_point(static_cast<int>(max_origin.x),
+                                                  static_cast<int>(max_origin.y)),
+                                max_cfg, buttons),
+             static_cast<LRESULT>(HTCAPTION));
+
+    POINT btn_pt{close_btn.x + 2, close_btn.y + 2};
+    REQUIRE(::ClientToScreen(win.hwnd(), &btn_pt) != FALSE);
+    CHECK_EQ(handle_nc_hit_test(win.hwnd(),
+                                pack_screen_point(static_cast<int>(btn_pt.x),
+                                                  static_cast<int>(btn_pt.y)),
+                                max_cfg, buttons),
+             static_cast<LRESULT>(HTCLIENT));
+
+    // Step 4: Live restore returns exact resized geometry, normal bounds, and HTTOPLEFT hit-test.
+    win.spy().reset();
+    ::SetWindowLongPtrW(win.hwnd(), GWL_STYLE, normal_style & ~static_cast<LONG_PTR>(WS_MAXIMIZE));
+    REQUIRE(::SetWindowPos(win.hwnd(), nullptr,
+                           static_cast<int>(wr_resized.left),
+                           static_cast<int>(wr_resized.top),
+                           static_cast<int>(wr_resized.right - wr_resized.left),
+                           static_cast<int>(wr_resized.bottom - wr_resized.top),
+                           SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) != FALSE);
+
+    CHECK(::IsZoomed(win.hwnd()) == FALSE);
+    CHECK(win.spy().calc_true_calls >= 1);
+    CHECK_EQ(win.spy().non_wvr_count, 0);
+
+    RECT cr_restored{};
+    REQUIRE(::GetClientRect(win.hwnd(), &cr_restored) != FALSE);
+    CHECK(rects_equal(cr_restored, RECT{0L, 0L, 520L, 415L}));
+    CHECK(capture_normal_window_bounds(win.hwnd()) == norm_before_max);
+    CHECK_EQ(handle_nc_hit_test(win.hwnd(), pack_screen_point(-20, -15),
+                                ChromeHitConfig{6, 32, 1.0f, false}),
+             static_cast<LRESULT>(HTTOPLEFT));
+    CHECK_EQ(::IsWindowVisible(win.hwnd()), FALSE);
+}
+
+TEST(BorderlessChrome, LiveNcCalcSize_CornerResizeStormReturnsWvrRedrawWithZeroDriftOrLeak) {
+    // Warm up class registration and message queue before snapshotting GUI object baselines.
+    {
+        ScopedNcCalcSpyWindow warmup{100, 100, 320, 240,
+                                     WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX};
+        REQUIRE(warmup.hwnd() != nullptr);
+        REQUIRE(::IsWindowVisible(warmup.hwnd()) == FALSE);
+    }
+
+    const HANDLE process = ::GetCurrentProcess();
+    const DWORD baseline_user = ::GetGuiResources(process, GR_USEROBJECTS);
+    const DWORD baseline_gdi = ::GetGuiResources(process, GR_GDIOBJECTS);
+
+    {
+        ScopedNcCalcSpyWindow win{300, 260, 520, 380,
+                                  WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX};
+        REQUIRE(win.hwnd() != nullptr);
+        REQUIRE(::IsWindowVisible(win.hwnd()) == FALSE);
+        win.spy().reset();
+
+        int x = 300;
+        int y = 260;
+        int w = 520;
+        int h = 380;
+
+        std::mt19937_64 rng(0x5243324E4343414CULL);
+
+        for (int i = 0; i < 500; ++i) {
+            const int corner = i % 4;
+            int nw = 240 + static_cast<int>(rng() % 560ULL);
+            int nh = 180 + static_cast<int>(rng() % 420ULL);
+            if (nw == w && nh == h) {
+                nw = (nw < 790) ? (nw + 7) : (nw - 7);
+            }
+
+            int nx = x;
+            int ny = y;
+            if (corner == 0) {
+                // TopLeft drag: pin (right, bottom).
+                const int right = x + w;
+                const int bottom = y + h;
+                nx = right - nw;
+                ny = bottom - nh;
+            } else if (corner == 1) {
+                // TopRight drag: pin (left, bottom).
+                const int bottom = y + h;
+                nx = x;
+                ny = bottom - nh;
+            } else if (corner == 2) {
+                // BottomLeft drag: pin (right, top).
+                const int right = x + w;
+                nx = right - nw;
+                ny = y;
+            } else {
+                // BottomRight drag: pin (left, top).
+                nx = x;
+                ny = y;
+            }
+
+            REQUIRE(::SetWindowPos(win.hwnd(), nullptr, nx, ny, nw, nh,
+                                   SWP_NOZORDER | SWP_NOACTIVATE) != FALSE);
+
+            RECT wr{};
+            RECT cr{};
+            REQUIRE(::GetWindowRect(win.hwnd(), &wr) != FALSE);
+            REQUIRE(::GetClientRect(win.hwnd(), &cr) != FALSE);
+            CHECK(rects_equal(wr, RECT{static_cast<LONG>(nx), static_cast<LONG>(ny),
+                                       static_cast<LONG>(nx + nw), static_cast<LONG>(ny + nh)}));
+            CHECK(rects_equal(cr, RECT{0L, 0L, static_cast<LONG>(nw), static_cast<LONG>(nh)}));
+
+            x = nx;
+            y = ny;
+            w = nw;
+            h = nh;
+        }
+
+        CHECK(win.spy().calc_true_calls >= 500);
+        CHECK_EQ(win.spy().non_wvr_count, 0);
+        CHECK_EQ(win.spy().wvr_redraw_count, win.spy().calc_true_calls);
+
+        // Final live WS_MAXIMIZE SWP_FRAMECHANGED step using monitor rcMonitor +/-8px overhang.
+        HMONITOR mon = ::MonitorFromWindow(win.hwnd(), MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        REQUIRE(mon != nullptr);
+        REQUIRE(::GetMonitorInfoW(mon, &mi) != FALSE);
+
+        const int calls_before_max = win.spy().calc_true_calls;
+        const LONG_PTR style = ::GetWindowLongPtrW(win.hwnd(), GWL_STYLE);
+        ::SetWindowLongPtrW(win.hwnd(), GWL_STYLE, style | WS_MAXIMIZE);
+        REQUIRE(::SetWindowPos(win.hwnd(), nullptr,
+                               static_cast<int>(mi.rcMonitor.left - 8L),
+                               static_cast<int>(mi.rcMonitor.top - 8L),
+                               static_cast<int>((mi.rcMonitor.right - mi.rcMonitor.left) + 16L),
+                               static_cast<int>((mi.rcMonitor.bottom - mi.rcMonitor.top) + 16L),
+                               SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) != FALSE);
+
+        CHECK(win.spy().calc_true_calls > calls_before_max);
+        CHECK_EQ(win.spy().non_wvr_count, 0);
+
+        RECT cr_max{};
+        REQUIRE(::GetClientRect(win.hwnd(), &cr_max) != FALSE);
+        CHECK_EQ(cr_max.right - cr_max.left, mi.rcWork.right - mi.rcWork.left);
+        CHECK_EQ(cr_max.bottom - cr_max.top, mi.rcWork.bottom - mi.rcWork.top);
+        CHECK_EQ(::IsWindowVisible(win.hwnd()), FALSE);
+    }
+
+    CHECK_EQ(::GetGuiResources(process, GR_USEROBJECTS), baseline_user);
+    CHECK_EQ(::GetGuiResources(process, GR_GDIOBJECTS), baseline_gdi);
 }

@@ -236,15 +236,20 @@ if ($BuildApp) {
         exit 1
     }
 
-    # Compile Windows DPI manifest resource via windres
+    # Compile Windows DPI manifest and icon resources via windres
     $AppRc = Join-Path $RepoRoot "src\app.rc"
+    $ResourceH = Join-Path $RepoRoot "src\resource.h"
     $Manifest = Join-Path $RepoRoot "src\pin_notes.manifest"
+    $AppIcon = Join-Path $RepoRoot "assets\icons\pin_notes.ico"
     $AppResObj = Join-Path $ObjDir "app.res.o"
     $NeedRes = -not (Test-Path $AppResObj)
     if (-not $NeedRes) {
         $ResTime = (Get-Item $AppResObj).LastWriteTimeUtc
-        if (((Get-Item $AppRc).LastWriteTimeUtc -gt $ResTime) -or ((Get-Item $Manifest).LastWriteTimeUtc -gt $ResTime)) {
-            $NeedRes = $true
+        foreach ($ResDep in @($AppRc, $ResourceH, $Manifest, $AppIcon)) {
+            if ((-not (Test-Path $ResDep)) -or ((Get-Item $ResDep).LastWriteTimeUtc -gt $ResTime)) {
+                $NeedRes = $true
+                break
+            }
         }
     }
     if ($NeedRes) {

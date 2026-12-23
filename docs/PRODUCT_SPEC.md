@@ -20,7 +20,7 @@
 All Pin Notes windows use a custom **borderless window** frame supporting caption drag, edge resizing, and standard Windows snap behavior.
 
 ### 2.1 Visual Theme, Opacity & Typography
-- **Windows 98 Theme (v1 Default):** Classic 1px/2px 3D beveled borders (`#C0C0C0` chrome, `#000080` active title bar, crisp `#FFFFFF`/`#808080`/`#000000` bevels, high-contrast note surface), implemented via a data-driven `Theme` token struct so future presets remain clean.
+- **Windows 98 Theme (v1 Default):** Classic 1px/2px 3D beveled borders (outer 2px raised window frame + 3px `#D4D0C8` gutter when restored, collapsing to `0` when maximized; `#000080` → `#1084D0` active and `#808080` → `#B5B5B5` inactive title gradients; authentic `EDGE_SUNKEN` client wells; embedded Concept D `assets/icons/pin_notes.ico` in title bar, taskbar, and System Tray), implemented via a data-driven `Theme` token struct so future presets remain clean.
 - **100% Solid Opacity:** All windows render at 100% opacity in v1 (no window transparency or opacity slider).
 - **Typography (16px Minimum Base):** Minimum base body font size is **16px**, using **`IBMPlexSans-Medium.ttf`** (500 weight) as the regular body font, paired with **`IBMPlexSans-MediumItalic.ttf`**, **`IBMPlexSans-Bold.ttf`**, **`IBMPlexSans-BoldItalic.ttf`** for Markdown emphasis/headings, and **`IBMPlexMono-Medium.ttf`** for inline/fenced code blocks and plain `.txt` notes. Selected static `.ttf` files and `OFL.txt` (SIL Open Font License 1.1) are bundled privately in `assets/fonts/` and loaded at runtime without system font installation.
 

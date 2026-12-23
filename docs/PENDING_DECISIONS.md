@@ -6,22 +6,17 @@ Open creative, visual, UX, and product-direction decisions reserved for human di
 
 ---
 
-- **`DEC-011` `[FEEL/UX]` — Stage 2 Live Shell Manual Playtest (`Win+D`, Tray, Single-Instance, Startup, Aero Snap & DPI)**
+- **`DEC-011` `[FEEL/UX]` — Stage 2 Live Shell Manual Playtest (`Win+D`, Stardock Fences `RC-1b`, Resize Feel, Tray & DPI)**
   - **Area / Seam:** `src/main.cpp`, `src/platform/WindowLayerManager.cpp`, `src/platform/TrayController.cpp`, `src/ui/BorderlessChrome.cpp`
-  - **What's Ready:** `build/PinNotes.exe` compiles and links cleanly with embedded `PerMonitorV2` manifest, Win98 100%-opaque beveled chrome, `WindowLayerManager`, `BorderlessChrome`, `SingleInstance`, `TrayController`, `StartupRegistry`, `AppPaths`, `FileWatcher`, and `TaskbarCreated` recovery (191/191 core tests + 61/61 platform tests passing).
-  - **Human Action Needed:** Run `build\PinNotes.exe` and playtest: (1) Normal / Top / Desktop switching via title-bar buttons and `Ctrl+Shift+L` (restored, maximized, minimized), (2) `Win+D` survival in `Desktop-Pinned` mode and taskbar/`Alt+Tab` hide & restore, (3) Close (`X`) → System Tray, single/double-click tray restore, Tray `Open` / `Run on Startup` / `Quit`, (4) relaunching `PinNotes.exe` wakes Tray-Resident state without demoting a visible `Desktop-Pinned` Main Window, (5) Aero Snap, multi-monitor negative-coord drag, DPI scaling, and Explorer restart (`TaskbarCreated`), and (6) confirm whether the 2px resize-grip overlap on outer top/right edges of title-bar buttons at 100% DPI feels acceptable or should be inset in Stage 3.
-
-- **`DEC-012` `[ASSET]` — Custom Application & System Tray Icon (`.ico`)**
-  - **Area / Seam:** `src/app.rc`, `src/main.cpp`, `src/platform/TrayController.hpp` (expected asset e.g. `assets/icons/pin_notes.ico`)
-  - **What's Ready:** `TrayController::init` clones any supplied `HICON` safely into `UniqueHIcon` and falls back cleanly to system `IDI_APPLICATION` when `nullptr`.
-  - **Human Action Needed:** Provide or approve a multi-size Windows `.ico` asset (`16/24/32/48px`) to replace the default `IDI_APPLICATION` icon in `src/app.rc` for the window and System Tray.
+  - **What's Ready:** `RC-1a` (`SWP_NOZORDER` preservation + raise veto + `SWP_NOOWNERZORDER`), `RC-2` (`WVR_REDRAW` + synchronous `WM_SIZE` paint + `WM_DPICHANGED` ordering), `RC-3` (authentic Win98 `#D4D0C8` frame/gutter/gradients + Concept D `pin_notes.ico`), and all Stage 2 platform services are verified (`191/191` core + `72/72` platform tests).
+  - **Human Action Needed:** Run `build\PinNotes.exe` and confirm: (1) smooth zero-stutter Desktop-Pinned drag & Stardock Fences coexistence (`RC-1b`), (2) `Win+D` survival and taskbar/`Alt+Tab` hide & restore, (3) Top/Left corner resize steadiness, (4) Close-to-Tray, Single-Instance wake, Startup toggle, and Explorer restart (`TaskbarCreated`).
 
 - **`DEC-013` `[FEEL/UX]` — `FileWatcher` >62-Directory Cap & Offline Network Share User Feedback**
   - **Area / Seam:** `src/platform/FileWatcher.cpp`, Stage 3 `MainWindow` UI
-  - **What's Ready:** `FileWatcher` cleanly enforces `kMaxWatchedDirs = MAXIMUM_WAIT_OBJECTS - 2` (62), deduplicates parent directories, evicts inaccessible watches without spinning, and resumes on `set_watched_files`.
-  - **Human Action Needed:** Decide in Stage 3 whether hitting the 62-directory watch cap or an offline/disconnected share should show a non-blocking warning banner or fail silently.
+  - **What's Ready:** `FileWatcher` enforces `kMaxWatchedDirs = 62`, deduplicates parent directories, evicts inaccessible watches without spinning, and resumes on `set_watched_files`.
+  - **Human Action Needed:** Confirm Stage 3 non-blocking warning indicator/banner wording/placement (recommended over silent failure).
 
 - **`DEC-014` `[FEEL/UX]` — Policy-Blocked `Run on Startup` Registry Write Feedback**
   - **Area / Seam:** `src/main.cpp`, `src/platform/StartupRegistry.cpp`, Stage 3 Tray/Settings UI
-  - **What's Ready:** `set_run_on_startup` returns `bool` cleanly on registry failure and the tray checkmark always reflects live `HKCU` query state.
-  - **Human Action Needed:** Decide in Stage 3 whether a policy-blocked `HKCU\...\Run` write when toggling Run on Startup should show a user prompt/toast or silently leave the checkmark unchecked.
+  - **What's Ready:** `set_run_on_startup` returns `bool` cleanly on registry failure and the tray checkmark reflects live `HKCU` query state.
+  - **Human Action Needed:** Confirm native `MessageBoxW` alert wording when `HKCU\...\Run` write is policy-blocked (user agreed to show prompt).

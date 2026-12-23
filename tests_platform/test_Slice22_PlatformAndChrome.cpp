@@ -19,10 +19,12 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -90,6 +92,128 @@ LPARAM pack_screen_point(int x, int y) noexcept {
     const auto ly = static_cast<WORD>(static_cast<short>(y));
     return MAKELPARAM(lx, ly);
 }
+
+enum class SeamEventKind { PosChanging, NcCalcSize, Size };
+
+struct SeamEvent {
+    SeamEventKind kind{};
+    bool pos_mutated = false;
+    UINT pos_out_flags = 0;
+    LRESULT nc_ret = 0;
+    RECT nc_out_rgrc0{};
+    int size_w = 0;
+    int size_h = 0;
+};
+
+struct CoupledSeamSpy {
+    WindowLayerManager* mgr = nullptr;
+    std::vector<SeamEvent> events;
+};
+
+LRESULT CALLBACK coupled_seam_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    auto* spy = reinterpret_cast<CoupledSeamSpy*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_WINDOWPOSCHANGING: {
+            if (spy != nullptr && spy->mgr != nullptr && lparam != 0) {
+                auto* pos = reinterpret_cast<WINDOWPOS*>(lparam);
+                const HWND in_insert = pos->hwndInsertAfter;
+                const UINT in_flags = pos->flags;
+                spy->mgr->handle_window_pos_changing(pos);
+                const bool mutated = (pos->hwndInsertAfter != in_insert) || (pos->flags != in_flags);
+                SeamEvent ev{};
+                ev.kind = SeamEventKind::PosChanging;
+                ev.pos_mutated = mutated;
+                ev.pos_out_flags = pos->flags;
+                spy->events.push_back(ev);
+                return 0;
+            }
+            break;
+        }
+        case WM_NCCALCSIZE: {
+            const LRESULT ret = handle_nc_calc_size(hwnd, wparam, lparam);
+            if (spy != nullptr && wparam == static_cast<WPARAM>(TRUE) && lparam != 0) {
+                const auto* params = reinterpret_cast<const NCCALCSIZE_PARAMS*>(lparam);
+                SeamEvent ev{};
+                ev.kind = SeamEventKind::NcCalcSize;
+                ev.nc_ret = ret;
+                ev.nc_out_rgrc0 = params->rgrc[0];
+                spy->events.push_back(ev);
+            }
+            return ret;
+        }
+        case WM_SIZE: {
+            if (spy != nullptr) {
+                SeamEvent ev{};
+                ev.kind = SeamEventKind::Size;
+                ev.size_w = static_cast<int>(LOWORD(lparam));
+                ev.size_h = static_cast<int>(HIWORD(lparam));
+                spy->events.push_back(ev);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return ::DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+const wchar_t* ensure_coupled_window_class() {
+    static const wchar_t* kClassName = L"PinNotesSlice22CoupledSeamTestClass";
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &coupled_seam_wnd_proc;
+        wc.hInstance = ::GetModuleHandleW(nullptr);
+        wc.lpszClassName = kClassName;
+        if (::RegisterClassExW(&wc) != 0 || ::GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+            registered = true;
+        }
+    }
+    return kClassName;
+}
+
+class ScopedCoupledWindow {
+public:
+    ScopedCoupledWindow(int x, int y, int width, int height,
+                        DWORD style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+                        DWORD ex_style = 0) {
+        const wchar_t* cls = ensure_coupled_window_class();
+        hwnd_ = ::CreateWindowExW(ex_style, cls, L"PinNotesCoupledSeamTest", style,
+                                  x, y, width, height, nullptr, nullptr,
+                                  ::GetModuleHandleW(nullptr), nullptr);
+    }
+
+    ~ScopedCoupledWindow() {
+        destroy();
+    }
+
+    ScopedCoupledWindow(const ScopedCoupledWindow&) = delete;
+    ScopedCoupledWindow& operator=(const ScopedCoupledWindow&) = delete;
+
+    HWND hwnd() const noexcept {
+        return hwnd_;
+    }
+
+    void attach_spy(CoupledSeamSpy* spy) noexcept {
+        if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+            ::SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(spy));
+        }
+    }
+
+    void destroy() noexcept {
+        if (hwnd_ != nullptr) {
+            if (::IsWindow(hwnd_) != FALSE) {
+                ::SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
+                ::DestroyWindow(hwnd_);
+            }
+            hwnd_ = nullptr;
+        }
+    }
+
+private:
+    HWND hwnd_ = nullptr;
+};
 
 }  // namespace
 
@@ -361,15 +485,15 @@ TEST(WindowLayerManager, NullAndDestroyedHwndAreSafeNoOps) {
 }
 
 TEST(WindowLayerManager, HiddenWindowLayerTransitionsAndBottomClamp) {
+    // Use real Windows desktop shell owner when Explorer is running; if unavailable in a
+    // headless CI session, fall back to an auxiliary hidden owner window so transition
+    // invariants are still verified cleanly. Declare owner before win so reverse destruction
+    // destroys the owned window first and win sits at the top of this thread's Z-order.
+    HWND real_shell = find_desktop_shell_owner();
+    ScopedHiddenWindow fallback_owner{0, 0, 64, 64};
     ScopedHiddenWindow win{120, 120, 500, 360};
     REQUIRE(win.hwnd() != nullptr);
     REQUIRE(::IsWindowVisible(win.hwnd()) == FALSE);
-
-    // Use real Windows desktop shell owner when Explorer is running; if unavailable in a
-    // headless CI session, fall back to an auxiliary hidden owner window so transition
-    // invariants are still verified cleanly.
-    HWND real_shell = find_desktop_shell_owner();
-    ScopedHiddenWindow fallback_owner{0, 0, 64, 64};
     if (real_shell != nullptr) {
         CHECK(::IsWindow(real_shell) != FALSE);
         CHECK(::FindWindowExW(real_shell, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr);
@@ -411,16 +535,26 @@ TEST(WindowLayerManager, HiddenWindowLayerTransitionsAndBottomClamp) {
     // Verify SetParent was NEVER used (top-level window's GA_PARENT stays GetDesktopWindow).
     CHECK(::GetAncestor(win.hwnd(), GA_PARENT) == ::GetDesktopWindow());
 
-    // WM_WINDOWPOSCHANGING must clamp to HWND_BOTTOM and clear SWP_NOZORDER.
-    WINDOWPOS wp{};
-    wp.hwnd = win.hwnd();
-    wp.hwndInsertAfter = HWND_TOP;
-    wp.flags = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE;
-    mgr.handle_window_pos_changing(&wp);
-    CHECK(wp.hwndInsertAfter == HWND_BOTTOM);
-    CHECK((wp.flags & SWP_NOZORDER) == 0);
+    // WM_WINDOWPOSCHANGING must preserve SWP_NOZORDER on pure moves and veto raises with
+    // SWP_NOZORDER | SWP_NOOWNERZORDER without forcing HWND_BOTTOM.
+    WINDOWPOS wp_move{};
+    wp_move.hwnd = win.hwnd();
+    wp_move.hwndInsertAfter = HWND_TOP;
+    wp_move.flags = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE;
+    mgr.handle_window_pos_changing(&wp_move);
+    CHECK(wp_move.hwndInsertAfter == HWND_TOP);
+    CHECK_EQ(wp_move.flags, static_cast<UINT>(SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE));
 
-    // 3. DesktopPinned -> Normal (clears WS_EX_TOOLWINDOW, clears GWLP_HWNDPARENT, stops clamping).
+    WINDOWPOS wp_raise{};
+    wp_raise.hwnd = win.hwnd();
+    wp_raise.hwndInsertAfter = HWND_TOP;
+    wp_raise.flags = SWP_NOMOVE | SWP_NOSIZE;
+    mgr.handle_window_pos_changing(&wp_raise);
+    CHECK(wp_raise.hwndInsertAfter == HWND_TOP);
+    CHECK((wp_raise.flags & static_cast<UINT>(SWP_NOZORDER)) != 0);
+    CHECK((wp_raise.flags & static_cast<UINT>(SWP_NOOWNERZORDER)) != 0);
+
+    // 3. DesktopPinned -> Normal (clears WS_EX_TOOLWINDOW, clears GWLP_HWNDPARENT, stops vetoing).
     CHECK(mgr.apply_mode(LayerMode::Normal));
     CHECK_EQ(mgr.requested_layer(), LayerMode::Normal);
     CHECK(!mgr.desktop_attached());
@@ -435,10 +569,10 @@ TEST(WindowLayerManager, HiddenWindowLayerTransitionsAndBottomClamp) {
     WINDOWPOS wp_after{};
     wp_after.hwnd = win.hwnd();
     wp_after.hwndInsertAfter = HWND_TOP;
-    wp_after.flags = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE;
+    wp_after.flags = SWP_NOMOVE | SWP_NOSIZE;
     mgr.handle_window_pos_changing(&wp_after);
     CHECK(wp_after.hwndInsertAfter == HWND_TOP);
-    CHECK((wp_after.flags & SWP_NOZORDER) != 0);
+    CHECK((wp_after.flags & static_cast<UINT>(SWP_NOZORDER)) == 0);
 
     // 4. cycle_mode walks Normal -> AlwaysOnTop -> DesktopPinned -> Normal cleanly while staying hidden.
     CHECK_EQ(mgr.cycle_mode(), LayerMode::AlwaysOnTop);
@@ -461,8 +595,9 @@ TEST(WindowLayerManager, HiddenWindowLayerTransitionsAndBottomClamp) {
 }
 
 TEST(WindowLayerManager, FailedDesktopOwnerPreservesIntentAndRecoversOnExplorerRestart) {
-    ScopedHiddenWindow win{150, 150, 400, 300};
+    // Declare mock_owner before win so reverse destruction destroys the owned window first.
     ScopedHiddenWindow mock_owner{0, 0, 64, 64};
+    ScopedHiddenWindow win{150, 150, 400, 300};
     REQUIRE(win.hwnd() != nullptr);
     REQUIRE(mock_owner.hwnd() != nullptr);
 
@@ -590,17 +725,19 @@ TEST(BorderlessChrome, NcCalcSizeDpiChangedNormalBoundsAndDpiScale) {
     REQUIRE(win.hwnd() != nullptr);
     REQUIRE(::IsWindowVisible(win.hwnd()) == FALSE);
 
-    // WM_NCCALCSIZE: wparam == TRUE on non-maximized window leaves rgrc[0] intact and returns 0.
+    // WM_NCCALCSIZE: wparam == TRUE on live non-maximized window leaves rgrc[0] intact and returns WVR_REDRAW.
     NCCALCSIZE_PARAMS params{};
     params.rgrc[0] = RECT{160, 140, 680, 520};
     CHECK_EQ(handle_nc_calc_size(win.hwnd(), TRUE, reinterpret_cast<LPARAM>(&params)),
-             static_cast<LRESULT>(0));
+             static_cast<LRESULT>(WVR_REDRAW));
     CHECK_EQ(params.rgrc[0].left, 160L);
     CHECK_EQ(params.rgrc[0].top, 140L);
     CHECK_EQ(params.rgrc[0].right, 680L);
     CHECK_EQ(params.rgrc[0].bottom, 520L);
     CHECK_EQ(handle_nc_calc_size(win.hwnd(), FALSE, 0), static_cast<LRESULT>(0));
     CHECK_EQ(handle_nc_calc_size(win.hwnd(), TRUE, 0), static_cast<LRESULT>(0));
+    CHECK_EQ(handle_nc_calc_size(nullptr, TRUE, reinterpret_cast<LPARAM>(&params)),
+             static_cast<LRESULT>(0));
 
     // handle_dpi_changed applies suggested RECT without making window visible.
     RECT suggested{210, 180, 210 + 640, 180 + 420};
@@ -633,4 +770,220 @@ TEST(BorderlessChrome, NcCalcSizeDpiChangedNormalBoundsAndDpiScale) {
     CHECK(std::isfinite(scale));
     CHECK(scale >= 0.5f && scale <= 8.0f);
     CHECK_EQ(get_window_dpi_scale(nullptr), 1.0f);
+}
+
+// ============================================================================
+// 5. Cross-Layer WindowLayerManager + BorderlessChrome Seam Tests
+// ============================================================================
+
+TEST(BorderlessChrome, HandleDpiChanged_ExactIntMaxPlusOneOverflowBoundariesAreNoOps) {
+    // Arrange: declare owner before win so reverse destruction destroys the owned window first.
+    ScopedHiddenWindow owner{0, 0, 64, 64};
+    ScopedCoupledWindow win{120, 100, 400, 300};
+    REQUIRE(owner.hwnd() != nullptr);
+    REQUIRE(win.hwnd() != nullptr);
+    REQUIRE(::IsWindowVisible(win.hwnd()) == FALSE);
+
+    WindowLayerManager mgr{win.hwnd(), false, [&]() { return owner.hwnd(); }};
+    CoupledSeamSpy spy{};
+    spy.mgr = &mgr;
+    win.attach_spy(&spy);
+    REQUIRE(mgr.apply_mode(LayerMode::DesktopPinned));
+
+    RECT initial{};
+    REQUIRE(::GetWindowRect(win.hwnd(), &initial) != FALSE);
+    CHECK_EQ(initial.left, 120L);
+    CHECK_EQ(initial.top, 100L);
+    CHECK_EQ(initial.right, 520L);
+    CHECK_EQ(initial.bottom, 400L);
+
+    const std::array<RECT, 3> invalid_rects = {
+        RECT{-1L, 0L, std::numeric_limits<LONG>::max(), 200L},  // width == INT_MAX + 1
+        RECT{0L, -1L, 200L, std::numeric_limits<LONG>::max()},  // height == INT_MAX + 1
+        RECT{500L, 400L, 200L, 100L},                           // inverted rect
+    };
+
+    // Act / Assert
+    spy.events.clear();
+    for (const RECT& bad : invalid_rects) {
+        handle_dpi_changed(win.hwnd(), reinterpret_cast<LPARAM>(&bad));
+        CHECK(spy.events.empty());
+
+        RECT actual{};
+        REQUIRE(::GetWindowRect(win.hwnd(), &actual) != FALSE);
+        CHECK_EQ(actual.left, 120L);
+        CHECK_EQ(actual.top, 100L);
+        CHECK_EQ(actual.right, 520L);
+        CHECK_EQ(actual.bottom, 400L);
+        CHECK(::IsWindowVisible(win.hwnd()) == FALSE);
+        spy.events.clear();
+    }
+}
+
+TEST(BorderlessChrome, DesktopPinnedDpiShiftMaximizeRestartRestore_OrdersEventsWithZeroThrash) {
+    // Arrange: declare owners before win so reverse destruction destroys the owned window first.
+    ScopedHiddenWindow owner1{0, 0, 64, 64};
+    ScopedHiddenWindow owner2{0, 0, 64, 64};
+    ScopedCoupledWindow win{160, 140, 480, 320};
+    REQUIRE(owner1.hwnd() != nullptr);
+    REQUIRE(owner2.hwnd() != nullptr);
+    REQUIRE(win.hwnd() != nullptr);
+    REQUIRE(::IsWindowVisible(win.hwnd()) == FALSE);
+
+    HWND next_owner = owner1.hwnd();
+    WindowLayerManager mgr{win.hwnd(), false, [&]() { return next_owner; }};
+    CoupledSeamSpy spy{};
+    spy.mgr = &mgr;
+    win.attach_spy(&spy);
+    REQUIRE(mgr.apply_mode(LayerMode::DesktopPinned));
+
+    auto verify_dpi_shift_events = [&](int expected_w, int expected_h) {
+        std::size_t first_pos_idx = spy.events.size();
+        std::size_t first_nc_idx = spy.events.size();
+        std::size_t first_size_idx = spy.events.size();
+        int pos_count = 0;
+        int nc_count = 0;
+        bool saw_expected_size = false;
+
+        for (std::size_t i = 0; i < spy.events.size(); ++i) {
+            const SeamEvent& ev = spy.events[i];
+            if (ev.kind == SeamEventKind::PosChanging) {
+                if (first_pos_idx == spy.events.size()) {
+                    first_pos_idx = i;
+                }
+                ++pos_count;
+                CHECK(!ev.pos_mutated);
+                CHECK((ev.pos_out_flags & static_cast<UINT>(SWP_NOZORDER)) != 0);
+            } else if (ev.kind == SeamEventKind::NcCalcSize) {
+                if (first_nc_idx == spy.events.size()) {
+                    first_nc_idx = i;
+                }
+                ++nc_count;
+                CHECK_EQ(ev.nc_ret, static_cast<LRESULT>(WVR_REDRAW));
+            } else if (ev.kind == SeamEventKind::Size) {
+                if (first_size_idx == spy.events.size()) {
+                    first_size_idx = i;
+                }
+                if (ev.size_w == expected_w && ev.size_h == expected_h) {
+                    saw_expected_size = true;
+                }
+            }
+        }
+
+        CHECK(pos_count >= 1);
+        CHECK(nc_count >= 1);
+        CHECK(saw_expected_size);
+        CHECK(first_pos_idx < spy.events.size());
+        CHECK(first_nc_idx < spy.events.size());
+        CHECK(first_size_idx < spy.events.size());
+        CHECK(first_pos_idx < first_nc_idx);
+        CHECK(first_nc_idx < first_size_idx);
+    };
+
+    // Step 1: Negative-monitor DPI shift (720 x 480).
+    spy.events.clear();
+    RECT neg_suggested{-720L, -240L, 0L, 240L};
+    handle_dpi_changed(win.hwnd(), reinterpret_cast<LPARAM>(&neg_suggested));
+    verify_dpi_shift_events(720, 480);
+
+    RECT neg_wr{};
+    RECT neg_cr{};
+    REQUIRE(::GetWindowRect(win.hwnd(), &neg_wr) != FALSE);
+    REQUIRE(::GetClientRect(win.hwnd(), &neg_cr) != FALSE);
+    CHECK_EQ(neg_wr.left, -720L);
+    CHECK_EQ(neg_wr.top, -240L);
+    CHECK_EQ(neg_wr.right, 0L);
+    CHECK_EQ(neg_wr.bottom, 240L);
+    CHECK_EQ(neg_cr.left, 0L);
+    CHECK_EQ(neg_cr.top, 0L);
+    CHECK_EQ(neg_cr.right, 720L);
+    CHECK_EQ(neg_cr.bottom, 480L);
+    CHECK(reinterpret_cast<HWND>(::GetWindowLongPtrW(win.hwnd(), GWLP_HWNDPARENT)) == owner1.hwnd());
+    CHECK(::IsWindowVisible(win.hwnd()) == FALSE);
+
+    // Step 2: External HWND_TOP raise veto while DesktopPinned.
+    spy.events.clear();
+    ::SetWindowPos(win.hwnd(), HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    bool saw_veto = false;
+    for (const SeamEvent& ev : spy.events) {
+        if (ev.kind == SeamEventKind::PosChanging && ev.pos_mutated &&
+            (ev.pos_out_flags & static_cast<UINT>(SWP_NOZORDER | SWP_NOOWNERZORDER)) ==
+                static_cast<UINT>(SWP_NOZORDER | SWP_NOOWNERZORDER)) {
+            saw_veto = true;
+        }
+    }
+    CHECK(saw_veto);
+
+    // Step 3: Sign-crossing return DPI shift back to canonical {160, 140, 640, 460}.
+    spy.events.clear();
+    RECT return_suggested{160L, 140L, 640L, 460L};
+    handle_dpi_changed(win.hwnd(), reinterpret_cast<LPARAM>(&return_suggested));
+    verify_dpi_shift_events(480, 320);
+
+    RECT ret_wr{};
+    REQUIRE(::GetWindowRect(win.hwnd(), &ret_wr) != FALSE);
+    CHECK_EQ(ret_wr.left, 160L);
+    CHECK_EQ(ret_wr.top, 140L);
+    CHECK_EQ(ret_wr.right, 640L);
+    CHECK_EQ(ret_wr.bottom, 460L);
+    const WindowBounds norm_canonical = capture_normal_window_bounds(win.hwnd());
+
+    // Step 4: Maximize + on_explorer_restarted() while maximized + Restore.
+    HMONITOR mon = ::MonitorFromWindow(win.hwnd(), MONITOR_DEFAULTTONEAREST);
+    REQUIRE(mon != nullptr);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    REQUIRE(::GetMonitorInfoW(mon, &mi) != FALSE);
+
+    const LONG_PTR normal_style = ::GetWindowLongPtrW(win.hwnd(), GWL_STYLE);
+    ::SetWindowLongPtrW(win.hwnd(), GWL_STYLE, normal_style | static_cast<LONG_PTR>(WS_MAXIMIZE));
+    ::SetWindowPos(win.hwnd(), nullptr,
+                   mi.rcMonitor.left - 8,
+                   mi.rcMonitor.top - 8,
+                   (mi.rcMonitor.right - mi.rcMonitor.left) + 16,
+                   (mi.rcMonitor.bottom - mi.rcMonitor.top) + 16,
+                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    REQUIRE(::IsZoomed(win.hwnd()) != FALSE);
+
+    next_owner = owner2.hwnd();
+    spy.events.clear();
+    REQUIRE(mgr.on_explorer_restarted());
+
+    CHECK(::IsZoomed(win.hwnd()) != FALSE);
+    CHECK(::IsWindowVisible(win.hwnd()) == FALSE);
+    CHECK(reinterpret_cast<HWND>(::GetWindowLongPtrW(win.hwnd(), GWLP_HWNDPARENT)) == owner2.hwnd());
+
+    bool saw_work_area_calc = false;
+    for (const SeamEvent& ev : spy.events) {
+        if (ev.kind == SeamEventKind::PosChanging) {
+            CHECK(!ev.pos_mutated);
+        } else if (ev.kind == SeamEventKind::NcCalcSize) {
+            if (ev.nc_ret == static_cast<LRESULT>(WVR_REDRAW) &&
+                ev.nc_out_rgrc0.left == mi.rcWork.left &&
+                ev.nc_out_rgrc0.top == mi.rcWork.top &&
+                ev.nc_out_rgrc0.right == mi.rcWork.right &&
+                ev.nc_out_rgrc0.bottom == mi.rcWork.bottom) {
+                saw_work_area_calc = true;
+            }
+        }
+    }
+    CHECK(saw_work_area_calc);
+    CHECK(capture_normal_window_bounds(win.hwnd()) == norm_canonical);
+
+    const LONG_PTR max_style = ::GetWindowLongPtrW(win.hwnd(), GWL_STYLE);
+    ::SetWindowLongPtrW(win.hwnd(), GWL_STYLE, max_style & ~static_cast<LONG_PTR>(WS_MAXIMIZE));
+    ::SetWindowPos(win.hwnd(), nullptr, 160, 140, 480, 320,
+                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+
+    RECT restored_cr{};
+    REQUIRE(::GetClientRect(win.hwnd(), &restored_cr) != FALSE);
+    CHECK(::IsZoomed(win.hwnd()) == FALSE);
+    CHECK_EQ(restored_cr.left, 0L);
+    CHECK_EQ(restored_cr.top, 0L);
+    CHECK_EQ(restored_cr.right, 480L);
+    CHECK_EQ(restored_cr.bottom, 320L);
+    CHECK_EQ(handle_nc_hit_test(win.hwnd(), pack_screen_point(160, 140),
+                                ChromeHitConfig{6, 32, 1.0f, false}),
+             static_cast<LRESULT>(HTTOPLEFT));
+    CHECK(::IsWindowVisible(win.hwnd()) == FALSE);
 }
