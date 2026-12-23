@@ -1,0 +1,252 @@
+#pragma once
+
+#include "core/LayoutModel.hpp"
+#include "core/NoteStore.hpp"
+#include "core/NoteTypes.hpp"
+#include "platform/FileWatcher.hpp"
+#include "platform/Win32Handles.hpp"
+#include "platform/WindowLayerManager.hpp"
+#include "ui/NotePaneView.hpp"
+#include "ui/Theme.hpp"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d2d1.h>
+#include <shellapi.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace pin_notes::ui {
+
+class AppCoordinator;
+
+// Optional UI dialog overrides so automated tests never block on modal OS dialogs or MessageBoxW.
+struct MainWindowDialogHooks {
+    std::function<bool(HWND parent, std::wstring_view title, std::wstring_view msg)>
+        prompt_confirm_yes_no;
+    std::function<int(HWND parent, std::wstring_view title, std::wstring_view msg)>
+        prompt_save_discard_cancel;
+    std::function<std::optional<std::wstring>(HWND parent)> pick_open_file;
+    std::function<std::optional<std::wstring>(HWND parent, std::wstring_view suggested_name)>
+        pick_save_file;
+    std::function<std::optional<std::wstring>(HWND parent, std::wstring_view current_name)>
+        prompt_rename;
+    std::function<SHORT(int vk)> get_key_state;
+};
+
+// Full 3-panel borderless Win98 Main Window (Left Navigation/Search + Middle NotePaneView +
+// .md-only collapsible Chapters Panel).
+class MainWindow {
+public:
+    static constexpr wchar_t kWindowClassName[] = L"PinNotesMainWindowClass";
+
+    explicit MainWindow(AppCoordinator& coordinator);
+    ~MainWindow() noexcept;
+
+    MainWindow(const MainWindow&) = delete;
+    MainWindow& operator=(const MainWindow&) = delete;
+    MainWindow(MainWindow&&) = delete;
+    MainWindow& operator=(MainWindow&&) = delete;
+
+    // Creates the Main Window (passing show_window = false keeps it strictly hidden for tests).
+    bool create(HINSTANCE instance,
+                UINT single_instance_wakeup_msg = 0,
+                bool show_window = true,
+                int cmd_show = SW_SHOW);
+
+    void destroy() noexcept;
+
+    // Message-loop shortcut interceptor (catches Ctrl+* even when child RICHEDIT50W/EDIT has focus).
+    bool translate_shortcut_message(const MSG& msg);
+    // Direct shortcut dispatcher (testable without global GetKeyState).
+    bool handle_shortcut(WPARAM vk, bool ctrl, bool shift);
+
+    // Selects a note by NoteId and binds NotePaneView cleanly.
+    void select_note(core::NoteId id);
+
+    // Restores or focuses Main Window per PRODUCT_SPEC.md §3.2 (never demotes Desktop-Pinned).
+    void restore_or_focus();
+
+    // Prompts Save/Discard/Cancel if any Opened Note is Dirty, then destroys window cleanly.
+    bool request_quit();
+
+    // Offscreen/direct paint helper for WM_PAINT and deterministic headless DIB tests.
+    void paint_to_dc(HDC target_dc);
+
+    // Syncs DEC-013 FileWatcher warning banner from FileWatcher::status() (or test override).
+    void refresh_watcher_banner();
+    void set_watcher_status_override(std::optional<platform::FileWatcherStatus> status_override);
+    void set_dialog_hooks(MainWindowDialogHooks hooks);
+
+    core::MainWindowState capture_window_state() const noexcept;
+
+    HWND hwnd() const noexcept { return hwnd_; }
+    HWND search_edit_hwnd() const noexcept { return search_edit_; }
+    core::LayerMode layer_mode() const noexcept { return layer_manager_.requested_layer(); }
+    NotePaneView& note_pane() noexcept { return note_pane_; }
+    const NotePaneView& note_pane() const noexcept { return note_pane_; }
+    const std::vector<core::NoteId>& filtered_note_ids() const noexcept {
+        return filtered_note_ids_;
+    }
+    const RECT& left_list_rect_px() const noexcept { return left_list_px_; }
+    const RECT& new_temp_button_rect_px() const noexcept { return btn_new_temp_px_; }
+
+private:
+    static constexpr std::uint16_t kEditorControlId = 1001;
+    static constexpr std::uint16_t kSearchEditControlId = 1002;
+    static constexpr std::uint16_t kRenameEditControlId = 1003;
+    static constexpr UINT_PTR kFileWatcherDebounceTimerId = 1;
+    static constexpr UINT_PTR kFileWatcherRetryTimerId = 2;
+
+    enum class TitleButtonId : std::size_t {
+        LayerNormal = 0,
+        LayerTop = 1,
+        LayerDesktop = 2,
+        Minimize = 3,
+        Maximize = 4,
+        Close = 5,
+        Count = 6,
+    };
+
+    struct TitleButton {
+        TitleButtonId id = TitleButtonId::LayerNormal;
+        core::RectPx rect{};
+        const wchar_t* label = L"";
+        bool active = false;
+    };
+
+    struct ListRowHit {
+        core::NoteId note_id = core::kInvalidNoteId;
+        RECT rect_px{};
+        bool is_temp = false;
+    };
+
+    static LRESULT CALLBACK static_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+    static LRESULT CALLBACK rename_edit_subclass_proc(HWND hwnd,
+                                                      UINT msg,
+                                                      WPARAM wparam,
+                                                      LPARAM lparam);
+
+    LRESULT wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+
+    void rebuild_gdi_resources(float dpi_scale) noexcept;
+    void reload_titlebar_icon(float dpi_scale) noexcept;
+    bool ensure_back_buffer(HDC ref_dc, int width, int height) noexcept;
+    void release_back_buffer() noexcept;
+    void ensure_dc_render_target() noexcept;
+
+    void recompute_layout(bool defer_children);
+    void recompute_left_panel_layout(float scale);
+    void refresh_filtered_lists();
+    void handle_store_event(const core::NoteEvent& ev);
+
+    void paint_title_bar(HDC dc, const core::MainWindowLayout& layout, float scale) const noexcept;
+    void paint_left_panel(HDC dc,
+                          const core::MainWindowLayout& layout,
+                          float scale) const noexcept;
+
+    int hit_title_button(int x_px, int y_px) const noexcept;
+    void trigger_title_button(TitleButtonId id);
+    const ListRowHit* hit_list_row(int x_px, int y_px) const noexcept;
+
+    void show_file_menu();
+    void show_note_context_menu(core::NoteId note_id, bool is_temp, int screen_x, int screen_y);
+    void begin_inline_rename(core::NoteId note_id);
+    void commit_inline_rename(bool apply);
+
+    void action_new_temporary_note();
+    void action_open_file();
+    bool action_save_note(core::NoteId id);
+    bool action_save_note_as(core::NoteId id);
+    bool action_close_opened_note(core::NoteId id);
+    void action_delete_temporary_note(core::NoteId id);
+    void handle_drop_files(HDROP hdrop);
+
+    bool confirm_yes_no(std::wstring_view title, std::wstring_view msg) const;
+    int prompt_save_discard_cancel(std::wstring_view title, std::wstring_view msg) const;
+    std::optional<std::wstring> pick_open_file_path() const;
+    std::optional<std::wstring> pick_save_file_path(std::wstring_view suggested_name) const;
+
+    AppCoordinator& coordinator_;
+    HINSTANCE instance_ = nullptr;
+    HWND hwnd_ = nullptr;
+    HWND search_edit_ = nullptr;
+    HWND rename_edit_ = nullptr;
+    WNDPROC rename_orig_proc_ = nullptr;
+    core::NoteId renaming_note_id_ = core::kInvalidNoteId;
+
+    HICON fallback_small_icon_ = nullptr;
+    platform::UniqueHIcon titlebar_icon_{};
+    int titlebar_icon_px_ = 16;
+
+    UINT taskbar_created_msg_ = 0;
+    UINT single_instance_wakeup_msg_ = 0;
+    bool active_ = true;
+    bool allow_quit_ = false;
+    int pressed_title_button_ = -1;
+    bool pressed_file_btn_ = false;
+    bool pressed_new_btn_ = false;
+
+    platform::WindowLayerManager layer_manager_{nullptr, false};
+    core::SubscriptionId store_sub_id_ = core::kInvalidSubscriptionId;
+    NotePaneView note_pane_{};
+
+    std::string search_query_utf8_;
+    std::vector<core::NoteId> filtered_note_ids_;
+    std::vector<core::NoteId> filtered_temp_ids_;
+    std::vector<core::NoteId> filtered_opened_ids_;
+    std::vector<ListRowHit> list_row_hits_;
+    int left_scroll_y_px_ = 0;
+    int left_content_height_px_ = 0;
+    bool show_left_panel_ = false;
+
+    std::array<TitleButton, static_cast<std::size_t>(TitleButtonId::Count)> title_buttons_{};
+    std::array<core::RectPx, static_cast<std::size_t>(TitleButtonId::Count)>
+        interactive_caption_rects_{};
+
+    RECT left_panel_px_{};
+    RECT left_header_px_{};
+    RECT btn_file_px_{};
+    RECT search_well_px_{};
+    RECT search_edit_px_{};
+    RECT left_list_px_{};
+    RECT temp_hdr_px_{};
+    RECT open_hdr_px_{};
+    RECT btn_new_temp_draw_px_{};
+    RECT btn_new_temp_px_{};
+
+    std::optional<platform::FileWatcherStatus> watcher_status_override_{};
+    MainWindowDialogHooks dialog_hooks_{};
+
+    platform::UniqueComPtr<ID2D1DCRenderTarget> dc_rt_{};
+    platform::UniqueMemoryDc back_dc_{};
+    platform::UniqueGdiObject<HBITMAP> back_dib_{};
+    HGDIOBJ back_old_bmp_ = nullptr;
+    int back_width_ = 0;
+    int back_height_ = 0;
+
+    platform::UniqueGdiObject<HBRUSH> brush_chrome_{};
+    platform::UniqueGdiObject<HBRUSH> brush_surface_{};
+    platform::UniqueGdiObject<HBRUSH> brush_list_bg_{};
+    platform::UniqueGdiObject<HBRUSH> brush_sel_bg_{};
+    platform::UniqueGdiObject<HPEN> pen_hi_{};
+    platform::UniqueGdiObject<HPEN> pen_face_{};
+    platform::UniqueGdiObject<HPEN> pen_sh_{};
+    platform::UniqueGdiObject<HPEN> pen_dark_{};
+    platform::UniqueGdiObject<HFONT> font_ui_{};
+    platform::UniqueGdiObject<HFONT> font_ui_bold_{};
+};
+
+}  // namespace pin_notes::ui

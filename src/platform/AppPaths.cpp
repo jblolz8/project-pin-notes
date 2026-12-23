@@ -200,6 +200,71 @@ private:
 
 }  // namespace
 
+std::optional<std::wstring> parent_directory_wide(std::wstring_view abs_path) {
+    if (abs_path.empty() || has_embedded_nul(abs_path)) {
+        return std::nullopt;
+    }
+    std::wstring norm = normalize_separators(abs_path);
+    if (norm.back() == L'\\') {
+        return std::nullopt;
+    }
+
+    // Strictly require an absolute Windows file path with a complete root ending in '\'
+    // and at least one filename character after the root:
+    //   - <drive>:\<rest>
+    //   - \\?\<drive>:\<rest>
+    //   - \\<server>\<share>\<rest>
+    //   - \\?\UNC\<server>\<share>\<rest>
+    std::size_t root_end = 0;
+    if (norm.size() >= 8 && norm.compare(0, 4, L"\\\\?\\") == 0 &&
+        ascii_tolower(norm[4]) == L'u' && ascii_tolower(norm[5]) == L'n' &&
+        ascii_tolower(norm[6]) == L'c' && norm[7] == L'\\') {
+        const std::size_t srv_end = norm.find(L'\\', 8);
+        if (srv_end == std::wstring::npos || srv_end == 8) {
+            return std::nullopt;
+        }
+        const std::size_t share_end = norm.find(L'\\', srv_end + 1);
+        if (share_end == std::wstring::npos || share_end == srv_end + 1) {
+            return std::nullopt;
+        }
+        root_end = share_end + 1;
+    } else if (norm.size() >= 7 && norm.compare(0, 4, L"\\\\?\\") == 0 &&
+               is_ascii_alpha(norm[4]) && norm[5] == L':' && norm[6] == L'\\') {
+        root_end = 7;
+    } else if (norm.size() >= 2 && norm[0] == L'\\' && norm[1] == L'\\') {
+        if (norm.size() >= 4 && norm[2] == L'?' && norm[3] == L'\\') {
+            return std::nullopt;
+        }
+        const std::size_t srv_end = norm.find(L'\\', 2);
+        if (srv_end == std::wstring::npos || srv_end == 2) {
+            return std::nullopt;
+        }
+        const std::size_t share_end = norm.find(L'\\', srv_end + 1);
+        if (share_end == std::wstring::npos || share_end == srv_end + 1) {
+            return std::nullopt;
+        }
+        root_end = share_end + 1;
+    } else if (norm.size() >= 3 && is_ascii_alpha(norm[0]) && norm[1] == L':' &&
+               norm[2] == L'\\') {
+        root_end = 3;
+    } else {
+        return std::nullopt;
+    }
+
+    if (root_end >= norm.size()) {
+        return std::nullopt;
+    }
+
+    const std::size_t sep = norm.find_last_of(L'\\');
+    if (sep == std::wstring::npos || sep + 1 >= norm.size()) {
+        return std::nullopt;
+    }
+    if (sep < root_end) {
+        return norm.substr(0, root_end);
+    }
+    return norm.substr(0, sep);
+}
+
 std::optional<std::wstring> resolve_appdata_root() {
     UniqueCoTaskMem<wchar_t> roaming{};
     const HRESULT hr = ::SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, roaming.put());

@@ -41,6 +41,11 @@ std::optional<std::string> read_file_bytes(std::wstring_view abs_path);
 // Cleans up the temp file on any failure.
 bool write_file_atomic(std::wstring_view abs_path, std::string_view bytes);
 
+// Extracts the parent directory of an absolute Windows file path, preserving root slashes
+// (including C:\, \\?\C:\, \\server\share\, and \\?\UNC\server\share\).
+// Returns std::nullopt on empty, NUL-containing, relative, or trailing-separator paths.
+std::optional<std::wstring> parent_directory_wide(std::wstring_view abs_path);
+
 // Resolves the canonical final filesystem path via GetFinalPathNameByHandleW,
 // strips \\?\UNC\ -> \\ and \\?\<drive>: -> <drive>: case-preservingly (DEC-009),
 // and converts to UTF-8.

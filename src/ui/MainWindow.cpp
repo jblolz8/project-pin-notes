@@ -1,0 +1,1941 @@
+#include "ui/MainWindow.hpp"
+
+#include "core/SearchEngine.hpp"
+#include "core/TextUtils.hpp"
+#include "platform/Utf8Win32.hpp"
+#include "resource.h"
+#include "ui/AppCoordinator.hpp"
+#include "ui/BorderlessChrome.hpp"
+#include "ui/MarkdownRenderer.hpp"
+
+#include <commdlg.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <unordered_map>
+#include <utility>
+
+namespace pin_notes::ui {
+
+namespace {
+
+constexpr int kResizeBorderDip = 6;
+constexpr int kMinWindowWidthDip = 480;
+constexpr int kMinWindowHeightDip = 320;
+constexpr float kLeftHeaderHeightDip = 28.0f;
+constexpr float kSearchBarHeightDip = 26.0f;
+constexpr float kListSectionHeaderDip = 24.0f;
+constexpr float kListRowHeightDip = 22.0f;
+
+// Menu command IDs.
+constexpr UINT kCmdFileNewTemp = 2001;
+constexpr UINT kCmdFileOpen = 2002;
+constexpr UINT kCmdFileSave = 2003;
+constexpr UINT kCmdFileSaveAs = 2004;
+constexpr UINT kCmdFileRunOnStartup = 2005;
+constexpr UINT kCmdFileQuit = 2006;
+
+constexpr UINT kCmdCtxOpenWindow = 2101;
+constexpr UINT kCmdCtxRename = 2102;
+constexpr UINT kCmdCtxSave = 2103;
+constexpr UINT kCmdCtxSaveAs = 2104;
+constexpr UINT kCmdCtxDelete = 2105;
+constexpr UINT kCmdCtxClose = 2106;
+
+bool contains_px(const core::RectPx& r, int x, int y) noexcept {
+    return r.width > 0 && r.height > 0 && x >= r.x && x < r.x + r.width &&
+           y >= r.y && y < r.y + r.height;
+}
+
+bool pt_in_rect(const RECT& rc, int x, int y) noexcept {
+    return rc.right > rc.left && rc.bottom > rc.top &&
+           x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom;
+}
+
+bool is_empty_rect(const RECT& rc) noexcept {
+    return rc.right <= rc.left || rc.bottom <= rc.top;
+}
+
+bool has_supported_note_extension(std::wstring_view path) noexcept {
+    const std::size_t dot = path.find_last_of(L'.');
+    const std::size_t sep = path.find_last_of(L"\\/");
+    if (dot == std::wstring_view::npos || (sep != std::wstring_view::npos && dot < sep)) {
+        return false;
+    }
+    const std::wstring_view ext = path.substr(dot);
+    auto ieq = [](std::wstring_view a, std::wstring_view b) noexcept {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const wchar_t ca = (a[i] >= L'A' && a[i] <= L'Z') ? static_cast<wchar_t>(a[i] + 32) : a[i];
+            const wchar_t cb = (b[i] >= L'A' && b[i] <= L'Z') ? static_cast<wchar_t>(b[i] + 32) : b[i];
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return ieq(ext, L".md") || ieq(ext, L".txt");
+}
+
+struct ScopedDropFinish {
+    HDROP hdrop = nullptr;
+    explicit ScopedDropFinish(HDROP d) noexcept : hdrop(d) {}
+    ~ScopedDropFinish() noexcept {
+        if (hdrop != nullptr) {
+            ::DragFinish(hdrop);
+        }
+    }
+    ScopedDropFinish(const ScopedDropFinish&) = delete;
+    ScopedDropFinish& operator=(const ScopedDropFinish&) = delete;
+};
+
+}  // namespace
+
+MainWindow::MainWindow(AppCoordinator& coordinator)
+    : coordinator_(coordinator),
+      taskbar_created_msg_(::RegisterWindowMessageW(L"TaskbarCreated")) {
+    rebuild_gdi_resources(1.0f);
+}
+
+MainWindow::~MainWindow() noexcept {
+    destroy();
+}
+
+bool MainWindow::create(HINSTANCE instance,
+                        UINT single_instance_wakeup_msg,
+                        bool show_window,
+                        int cmd_show) {
+    destroy();
+    instance_ = (instance != nullptr) ? instance : ::GetModuleHandleW(nullptr);
+    single_instance_wakeup_msg_ = single_instance_wakeup_msg;
+    allow_quit_ = false;
+
+    HICON class_big = static_cast<HICON>(::LoadImageW(
+        instance_, MAKEINTRESOURCEW(IDI_PIN_NOTES), IMAGE_ICON,
+        ::GetSystemMetrics(SM_CXICON), ::GetSystemMetrics(SM_CYICON),
+        LR_DEFAULTCOLOR | LR_SHARED));
+    if (class_big == nullptr) {
+        class_big = ::LoadIconW(nullptr, IDI_APPLICATION);
+    }
+
+    HICON class_small = static_cast<HICON>(::LoadImageW(
+        instance_, MAKEINTRESOURCEW(IDI_PIN_NOTES), IMAGE_ICON,
+        ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR | LR_SHARED));
+    if (class_small == nullptr) {
+        class_small = class_big;
+    }
+    fallback_small_icon_ = class_small;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = &MainWindow::static_wnd_proc;
+    wc.hInstance = instance_;
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = class_big;
+    wc.hIconSm = class_small;
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kWindowClassName;
+
+    if (::RegisterClassExW(&wc) == 0 && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+
+    const core::MainWindowState& saved = coordinator_.loaded_main_window_state();
+    const int init_w = std::max(kMinWindowWidthDip, saved.bounds.width);
+    const int init_h = std::max(kMinWindowHeightDip, saved.bounds.height);
+    const int init_x = saved.bounds.x;
+    const int init_y = saved.bounds.y;
+
+    const DWORD style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU |
+                        WS_CLIPCHILDREN;
+    hwnd_ = ::CreateWindowExW(0, kWindowClassName, L"Pin Notes", style, init_x, init_y, init_w,
+                              init_h, nullptr, nullptr, instance_, this);
+    if (hwnd_ == nullptr) {
+        return false;
+    }
+
+    ::SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(class_big));
+    ::SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(class_small));
+    ::DragAcceptFiles(hwnd_, TRUE);
+
+    const float initial_scale = get_window_dpi_scale(hwnd_);
+    rebuild_gdi_resources(initial_scale);
+    reload_titlebar_icon(initial_scale);
+    ensure_dc_render_target();
+
+    // Native child EDIT Search Bar.
+    search_edit_ = ::CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL,
+        0, 0, 100, 20, hwnd_,
+        reinterpret_cast<HMENU>(static_cast<std::uintptr_t>(kSearchEditControlId)),
+        instance_, nullptr);
+    if (search_edit_ != nullptr && font_ui_) {
+        ::SendMessageW(search_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_.get()), FALSE);
+    }
+
+    // Embedded shared NotePaneView.
+    if (!note_pane_.create(hwnd_, coordinator_.dwrite_factory(), &coordinator_.font_loader(),
+                           &coordinator_.theme(), initial_scale, kEditorControlId)) {
+        destroy();
+        return false;
+    }
+
+    NotePaneCallbacks pane_cbs{};
+    pane_cbs.on_edit_body = [this](core::NoteId id, std::string body) {
+        return coordinator_.edit_note_body(id, std::move(body));
+    };
+    pane_cbs.on_toggle_checkbox = [this](core::NoteId id, std::uint64_t expected_rev,
+                                         std::size_t mark_offset) {
+        (void)coordinator_.toggle_checkbox(id, expected_rev, mark_offset);
+    };
+    pane_cbs.on_reload_from_disk = [this](core::NoteId id) {
+        (void)coordinator_.reload_note_from_disk(id);
+    };
+    pane_cbs.on_keep_local_edits = [this](core::NoteId id) {
+        (void)coordinator_.keep_local_edits(id);
+    };
+    pane_cbs.on_open_hyperlink = [this](std::string_view href) {
+        (void)coordinator_.open_hyperlink(href);
+    };
+    pane_cbs.on_layout_changed = [this]() {
+        if (hwnd_ != nullptr) {
+            recompute_layout(true);
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    };
+    note_pane_.set_callbacks(std::move(pane_cbs));
+    note_pane_.set_chapters_collapsed(saved.chapters_collapsed);
+
+    // Subscribe to NoteStore mutations.
+    store_sub_id_ = coordinator_.store().subscribe([this](const core::NoteEvent& ev) {
+        handle_store_event(ev);
+    });
+
+    // Bind initial active note & lists.
+    refresh_filtered_lists();
+    if (coordinator_.active_note_id() != core::kInvalidNoteId) {
+        note_pane_.bind_note(coordinator_.store(), coordinator_.active_note_id());
+    } else if (!coordinator_.store().notes().empty()) {
+        coordinator_.set_active_note_id(coordinator_.store().notes().front().id);
+        note_pane_.bind_note(coordinator_.store(), coordinator_.active_note_id());
+    }
+
+    layer_manager_.set_hwnd(hwnd_);
+    if (coordinator_.tray_enabled()) {
+        (void)coordinator_.tray_controller().init(
+            hwnd_, platform::kDefaultTrayCallbackMessage, class_small, L"Pin Notes");
+    }
+
+    refresh_watcher_banner();
+    recompute_layout(false);
+
+    if (show_window) {
+        ::ShowWindow(hwnd_, cmd_show);
+        ::UpdateWindow(hwnd_);
+        layer_manager_.set_visible(::IsWindowVisible(hwnd_) != FALSE);
+        (void)layer_manager_.apply_mode(saved.layer);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    } else {
+        layer_manager_.set_visible(false);
+        (void)layer_manager_.apply_mode(saved.layer);
+    }
+
+    return true;
+}
+
+void MainWindow::destroy() noexcept {
+    if (store_sub_id_ != core::kInvalidSubscriptionId) {
+        coordinator_.store().unsubscribe(store_sub_id_);
+        store_sub_id_ = core::kInvalidSubscriptionId;
+    }
+    commit_inline_rename(false);
+    note_pane_.destroy();
+    if (search_edit_ != nullptr && ::IsWindow(search_edit_) != FALSE) {
+        ::DestroyWindow(search_edit_);
+    }
+    search_edit_ = nullptr;
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+        allow_quit_ = true;
+        ::DestroyWindow(hwnd_);
+    }
+    hwnd_ = nullptr;
+    dc_rt_.reset();
+    release_back_buffer();
+}
+
+void MainWindow::rebuild_gdi_resources(float dpi_scale) noexcept {
+    const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
+    const ThemePalette& pal = coordinator_.theme().palette;
+
+    brush_chrome_.reset(::CreateSolidBrush(pal.chrome_face));
+    brush_surface_.reset(::CreateSolidBrush(pal.surface));
+    brush_list_bg_.reset(::CreateSolidBrush(pal.list_bg));
+    brush_sel_bg_.reset(::CreateSolidBrush(pal.selection_bg));
+    pen_hi_.reset(::CreatePen(PS_SOLID, 1, pal.highlight));
+    pen_face_.reset(::CreatePen(PS_SOLID, 1, pal.chrome_face));
+    pen_sh_.reset(::CreatePen(PS_SOLID, 1, pal.shadow));
+    pen_dark_.reset(::CreatePen(PS_SOLID, 1, pal.dark_shadow));
+
+    const float ui_dip = coordinator_.theme().typography.ui_chrome_dip;
+    font_ui_ = coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_MEDIUM, false);
+    font_ui_bold_ = coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_BOLD, false);
+    if (search_edit_ != nullptr && font_ui_) {
+        ::SendMessageW(search_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_.get()), TRUE);
+    }
+}
+
+void MainWindow::reload_titlebar_icon(float dpi_scale) noexcept {
+    const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
+    titlebar_icon_px_ = std::max(16, dip_to_px(16.0f, scale));
+    HICON loaded = static_cast<HICON>(::LoadImageW(
+        instance_, MAKEINTRESOURCEW(IDI_PIN_NOTES), IMAGE_ICON,
+        titlebar_icon_px_, titlebar_icon_px_, LR_DEFAULTCOLOR));
+    titlebar_icon_.reset(loaded);
+}
+
+void MainWindow::ensure_dc_render_target() noexcept {
+    if (!dc_rt_ && coordinator_.d2d_factory() != nullptr) {
+        dc_rt_ = create_dc_render_target(coordinator_.d2d_factory());
+    }
+}
+
+bool MainWindow::ensure_back_buffer(HDC ref_dc, int width, int height) noexcept {
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    if (!back_dc_) {
+        back_dc_.reset(::CreateCompatibleDC(ref_dc));
+        if (!back_dc_) {
+            return false;
+        }
+    }
+    if (back_dib_ && width <= back_width_ && height <= back_height_) {
+        return true;
+    }
+
+    if (back_old_bmp_ != nullptr) {
+        ::SelectObject(back_dc_.get(), back_old_bmp_);
+        back_old_bmp_ = nullptr;
+    }
+    back_dib_.reset();
+    back_width_ = 0;
+    back_height_ = 0;
+
+    const int cap_w = (width + 127) & ~127;
+    const int cap_h = (height + 127) & ~127;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = cap_w;
+    bmi.bmiHeader.biHeight = -cap_h;  // Top-down 32bpp BGRA DIB for Direct2D BindDC
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    back_dib_.reset(::CreateDIBSection(ref_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0));
+    if (!back_dib_ || bits == nullptr) {
+        back_dib_.reset();
+        return false;
+    }
+    HGDIOBJ prev = ::SelectObject(back_dc_.get(), back_dib_.get());
+    if (prev == nullptr || prev == HGDI_ERROR) {
+        back_dib_.reset();
+        return false;
+    }
+    back_old_bmp_ = prev;
+    back_width_ = cap_w;
+    back_height_ = cap_h;
+    return true;
+}
+
+void MainWindow::release_back_buffer() noexcept {
+    if (back_dc_ && back_old_bmp_ != nullptr) {
+        ::SelectObject(back_dc_.get(), back_old_bmp_);
+        back_old_bmp_ = nullptr;
+    }
+    back_dib_.reset();
+    back_dc_.reset();
+    back_width_ = 0;
+    back_height_ = 0;
+}
+
+void MainWindow::recompute_layout(bool defer_children) {
+    RECT cr{};
+    if (hwnd_ == nullptr || ::GetClientRect(hwnd_, &cr) == FALSE) {
+        return;
+    }
+    const int width = static_cast<int>(cr.right - cr.left);
+    const int height = static_cast<int>(cr.bottom - cr.top);
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    const float scale = get_window_dpi_scale(hwnd_);
+    const bool zoomed = (::IsZoomed(hwnd_) != FALSE);
+    const Win98ChromeMetrics cm = win98_chrome_metrics(zoomed);
+    const core::SizeDip client_dip{
+        static_cast<float>(width) / scale,
+        static_cast<float>(height) / scale,
+    };
+
+    const core::NoteFormat fmt = note_pane_.effective_format(coordinator_.store());
+    const core::ChaptersVisibility chap_vis = note_pane_.chapters_collapsed()
+                                                  ? core::ChaptersVisibility::Collapsed
+                                                  : core::ChaptersVisibility::Expanded;
+    const core::MainWindowLayout layout =
+        compute_win98_main_layout(client_dip, fmt, chap_vis, zoomed);
+
+    // Title bar buttons.
+    const RECT title_rc = to_win_rect(layout.title_bar, scale);
+    const int title_top = static_cast<int>(title_rc.top);
+    const int title_h = static_cast<int>(title_rc.bottom - title_rc.top);
+    const int pad = std::max(2, dip_to_px(cm.button_pad_dip, scale));
+    const int btn_h = std::max(14, title_h - pad * 2);
+    const int sys_w = std::max(18, dip_to_px(18.0f, scale));
+    const int mode_w = std::max(48, dip_to_px(54.0f, scale));
+    const int gap = std::max(2, dip_to_px(2.0f, scale));
+    const int by = title_top + (title_h - btn_h) / 2;
+
+    int cursor_x = static_cast<int>(title_rc.right) - pad;
+    auto place_right = [&](TitleButtonId id, int w, const wchar_t* label, bool active) {
+        cursor_x -= w;
+        title_buttons_[static_cast<std::size_t>(id)] = TitleButton{
+            id,
+            core::RectPx{cursor_x, by, w, btn_h},
+            label,
+            active,
+        };
+        cursor_x -= gap;
+    };
+
+    const core::LayerMode req = layer_manager_.requested_layer();
+    place_right(TitleButtonId::Close, sys_w, L"X", false);
+    place_right(TitleButtonId::Maximize, sys_w, zoomed ? L"\u25A3" : L"\u25A1", false);
+    place_right(TitleButtonId::Minimize, sys_w, L"_", false);
+
+    cursor_x -= dip_to_px(6.0f, scale);
+    place_right(TitleButtonId::LayerDesktop, mode_w + dip_to_px(6.0f, scale), L"Desktop",
+                req == core::LayerMode::DesktopPinned);
+    place_right(TitleButtonId::LayerTop, mode_w - dip_to_px(12.0f, scale), L"Top",
+                req == core::LayerMode::AlwaysOnTop);
+    place_right(TitleButtonId::LayerNormal, mode_w, L"Normal", req == core::LayerMode::Normal);
+
+    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
+        interactive_caption_rects_[i] = title_buttons_[i].rect;
+    }
+
+    // Left Panel layout.
+    show_left_panel_ = layout.show_left_panel;
+    if (layout.show_left_panel) {
+        left_panel_px_ = to_win_rect(layout.left_panel, scale);
+        RECT inner = left_panel_px_;
+        ::InflateRect(&inner, -2, -2);
+        const int lh_h = dip_to_px(kLeftHeaderHeightDip, scale);
+        left_header_px_ = RECT{inner.left, inner.top, inner.right,
+                               std::min<LONG>(inner.bottom, inner.top + lh_h)};
+
+        const int fpad = std::max(2, dip_to_px(3.0f, scale));
+        const int fb_h = std::max(14, static_cast<int>(left_header_px_.bottom - left_header_px_.top) - fpad * 2);
+        const int fb_w = dip_to_px(44.0f, scale);
+        btn_file_px_ = RECT{left_header_px_.left + fpad, left_header_px_.top + fpad,
+                            std::min<LONG>(left_header_px_.right, left_header_px_.left + fpad + fb_w),
+                            left_header_px_.top + fpad + fb_h};
+
+        const int sp_pad = dip_to_px(4.0f, scale);
+        const int search_h = dip_to_px(kSearchBarHeightDip, scale);
+        search_well_px_ = RECT{inner.left + sp_pad, left_header_px_.bottom + sp_pad,
+                               inner.right - sp_pad,
+                               std::min<LONG>(inner.bottom, left_header_px_.bottom + sp_pad + search_h)};
+        search_edit_px_ = search_well_px_;
+        ::InflateRect(&search_edit_px_, -3, -3);
+        if (search_edit_px_.right < search_edit_px_.left) {
+            search_edit_px_.right = search_edit_px_.left;
+        }
+        if (search_edit_px_.bottom < search_edit_px_.top) {
+            search_edit_px_.bottom = search_edit_px_.top;
+        }
+
+        left_list_px_ = RECT{inner.left, std::min<LONG>(inner.bottom, search_well_px_.bottom + sp_pad),
+                             inner.right, inner.bottom};
+    } else {
+        left_panel_px_ = RECT{};
+        left_header_px_ = RECT{};
+        btn_file_px_ = RECT{};
+        search_well_px_ = RECT{};
+        search_edit_px_ = RECT{};
+        left_list_px_ = RECT{};
+    }
+
+    recompute_left_panel_layout(scale);
+
+    // Batch-reposition child HWNDs (Search EDIT + NoteEditorHost) via DeferWindowPos.
+    HDWP hdwp = defer_children ? ::BeginDeferWindowPos(2) : nullptr;
+    if (search_edit_ != nullptr) {
+        const bool show_search = layout.show_left_panel && !is_empty_rect(search_edit_px_);
+        const int sw = std::max<int>(0, static_cast<int>(search_edit_px_.right - search_edit_px_.left));
+        const int sh = std::max<int>(0, static_cast<int>(search_edit_px_.bottom - search_edit_px_.top));
+        if (hdwp != nullptr) {
+            const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE |
+                               (show_search ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+            hdwp = ::DeferWindowPos(hdwp, search_edit_, nullptr, search_edit_px_.left,
+                                    search_edit_px_.top, sw, sh, flags);
+        } else {
+            ::SetWindowPos(search_edit_, nullptr, search_edit_px_.left, search_edit_px_.top, sw, sh,
+                           SWP_NOZORDER | SWP_NOACTIVATE |
+                               (show_search ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        }
+    }
+
+    hdwp = note_pane_.update_layout(coordinator_.store(), layout.middle_panel,
+                                    layout.chapters_panel, layout.show_chapters_panel, scale, hdwp);
+    if (hdwp != nullptr) {
+        ::EndDeferWindowPos(hdwp);
+    }
+}
+
+void MainWindow::recompute_left_panel_layout(float scale) {
+    list_row_hits_.clear();
+    temp_hdr_px_ = RECT{};
+    open_hdr_px_ = RECT{};
+    btn_new_temp_draw_px_ = RECT{};
+    btn_new_temp_px_ = RECT{};
+
+    if (!show_left_panel_ || is_empty_rect(left_list_px_)) {
+        left_content_height_px_ = 0;
+        left_scroll_y_px_ = 0;
+        return;
+    }
+
+    const int sec_h = std::max(18, dip_to_px(kListSectionHeaderDip, scale));
+    const int row_h = std::max(18, dip_to_px(kListRowHeightDip, scale));
+    const std::size_t temp_slots = std::max<std::size_t>(1u, filtered_temp_ids_.size());
+    const std::size_t opened_slots = std::max<std::size_t>(1u, filtered_opened_ids_.size());
+
+    const std::int64_t total_h =
+        static_cast<std::int64_t>(sec_h) * 2 +
+        static_cast<std::int64_t>(temp_slots + opened_slots) * static_cast<std::int64_t>(row_h);
+    left_content_height_px_ = static_cast<int>(
+        std::min<std::int64_t>(total_h, static_cast<std::int64_t>(std::numeric_limits<int>::max())));
+
+    const int list_h = static_cast<int>(left_list_px_.bottom - left_list_px_.top);
+    const int max_scroll = std::max(0, left_content_height_px_ - list_h);
+    left_scroll_y_px_ = std::clamp(left_scroll_y_px_, 0, max_scroll);
+
+    int y = left_list_px_.top - left_scroll_y_px_;
+    temp_hdr_px_ = RECT{left_list_px_.left, y, left_list_px_.right, y + sec_h};
+    const int new_w = dip_to_px(48.0f, scale);
+    btn_new_temp_draw_px_ = RECT{std::max<LONG>(temp_hdr_px_.left, temp_hdr_px_.right - new_w - 3),
+                                 temp_hdr_px_.top + 2, temp_hdr_px_.right - 3, temp_hdr_px_.bottom - 2};
+    if (::IntersectRect(&btn_new_temp_px_, &btn_new_temp_draw_px_, &left_list_px_) == FALSE) {
+        btn_new_temp_px_ = RECT{};
+    }
+    y += sec_h;
+
+    auto collect_rows = [&](const std::vector<core::NoteId>& ids, bool is_temp) {
+        if (ids.empty()) {
+            y += row_h;
+            return;
+        }
+        for (core::NoteId id : ids) {
+            const RECT rrc{left_list_px_.left, y, left_list_px_.right, y + row_h};
+            RECT clipped{};
+            if (::IntersectRect(&clipped, &rrc, &left_list_px_) != FALSE) {
+                list_row_hits_.push_back(ListRowHit{id, clipped, is_temp});
+            }
+            y += row_h;
+        }
+    };
+
+    collect_rows(filtered_temp_ids_, true);
+    open_hdr_px_ = RECT{left_list_px_.left, y, left_list_px_.right, y + sec_h};
+    y += sec_h;
+    collect_rows(filtered_opened_ids_, false);
+}
+
+void MainWindow::refresh_filtered_lists() {
+    const auto& all_notes = coordinator_.store().notes();
+    filtered_note_ids_ = core::search_notes(all_notes, search_query_utf8_);
+
+    filtered_temp_ids_.clear();
+    filtered_opened_ids_.clear();
+    std::unordered_map<core::NoteId, core::NoteKind> kind_by_id;
+    kind_by_id.reserve(all_notes.size());
+    for (const core::NoteRecord& rec : all_notes) {
+        kind_by_id.emplace(rec.id, rec.kind);
+    }
+    for (core::NoteId id : filtered_note_ids_) {
+        const auto it = kind_by_id.find(id);
+        if (it == kind_by_id.end()) {
+            continue;
+        }
+        if (it->second == core::NoteKind::Temporary) {
+            filtered_temp_ids_.push_back(id);
+        } else {
+            filtered_opened_ids_.push_back(id);
+        }
+    }
+    if (hwnd_ != nullptr) {
+        recompute_left_panel_layout(get_window_dpi_scale(hwnd_));
+    }
+}
+
+void MainWindow::handle_store_event(const core::NoteEvent& ev) {
+    note_pane_.on_note_store_event(coordinator_.store(), ev);
+    if (ev.kind != core::NoteEventKind::NoteContentChanged || !search_query_utf8_.empty()) {
+        refresh_filtered_lists();
+    }
+
+    const core::NoteId active = coordinator_.active_note_id();
+    if (note_pane_.note_id() != active) {
+        note_pane_.bind_note(coordinator_.store(), active);
+    }
+
+    if (hwnd_ != nullptr) {
+        recompute_layout(true);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::select_note(core::NoteId id) {
+    if (id != core::kInvalidNoteId && coordinator_.store().find(id) == nullptr) {
+        return;
+    }
+    commit_inline_rename(false);
+    coordinator_.set_active_note_id(id);
+    note_pane_.bind_note(coordinator_.store(), id);
+    if (hwnd_ != nullptr) {
+        recompute_layout(true);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::restore_or_focus() {
+    if (hwnd_ == nullptr || ::IsWindow(hwnd_) == FALSE) {
+        return;
+    }
+    const bool is_desktop_pinned =
+        (layer_manager_.requested_layer() == core::LayerMode::DesktopPinned);
+    const bool is_hidden = (::IsWindowVisible(hwnd_) == FALSE) || !layer_manager_.visible();
+
+    if (is_hidden) {
+        layer_manager_.set_visible(true);
+        if (is_desktop_pinned) {
+            const int show_cmd = (::IsZoomed(hwnd_) != FALSE) ? SW_SHOWNA : SW_SHOWNOACTIVATE;
+            if (!layer_manager_.desktop_attached()) {
+                (void)layer_manager_.apply_mode(core::LayerMode::DesktopPinned);
+            }
+            ::ShowWindow(hwnd_, show_cmd);
+            ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        } else {
+            ::ShowWindow(hwnd_, ::IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
+            ::SetForegroundWindow(hwnd_);
+        }
+        recompute_layout(true);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    if (!is_desktop_pinned) {
+        if (::IsIconic(hwnd_) != FALSE) {
+            ::ShowWindow(hwnd_, SW_RESTORE);
+        }
+        ::SetForegroundWindow(hwnd_);
+    }
+}
+
+bool MainWindow::request_quit() {
+    commit_inline_rename(true);
+
+    if (coordinator_.store().has_dirty_opened_notes()) {
+        const int choice = prompt_save_discard_cancel(
+            L"Pin Notes — Unsaved Changes",
+            L"One or more opened notes have unsaved changes.\n\n"
+            L"Yes = Save All, No = Discard Changes, Cancel = Stay Open");
+        if (choice == IDCANCEL) {
+            return false;
+        }
+        if (choice == IDYES) {
+            std::vector<core::NoteId> dirty_ids;
+            for (const core::NoteRecord& rec : coordinator_.store().notes()) {
+                if (rec.kind == core::NoteKind::Opened && rec.sync.dirty) {
+                    dirty_ids.push_back(rec.id);
+                }
+            }
+            for (core::NoteId id : dirty_ids) {
+                if (!action_save_note(id)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+        coordinator_.cache_main_window_state(capture_window_state());
+    }
+    (void)coordinator_.save_session_manifest();
+    allow_quit_ = true;
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+        ::DestroyWindow(hwnd_);
+    }
+    return true;
+}
+
+void MainWindow::refresh_watcher_banner() {
+    const platform::FileWatcherStatus st = watcher_status_override_.has_value()
+                                               ? *watcher_status_override_
+                                               : coordinator_.file_watcher().status();
+    if (st.skipped_over_cap_dirs > 0) {
+        note_pane_.set_watcher_warning(std::wstring(kDefaultWatcherCapWarningText));
+    } else if (st.failed_dirs > 0) {
+        note_pane_.set_watcher_warning(std::wstring(kDefaultWatcherOfflineWarningText));
+    } else {
+        note_pane_.set_watcher_warning({});
+    }
+}
+
+void MainWindow::set_watcher_status_override(
+    std::optional<platform::FileWatcherStatus> status_override) {
+    watcher_status_override_ = status_override;
+    refresh_watcher_banner();
+}
+
+void MainWindow::set_dialog_hooks(MainWindowDialogHooks hooks) {
+    dialog_hooks_ = std::move(hooks);
+}
+
+core::MainWindowState MainWindow::capture_window_state() const noexcept {
+    core::MainWindowState st{};
+    st.visible = (hwnd_ != nullptr && ::IsWindowVisible(hwnd_) != FALSE);
+    st.layer = layer_manager_.requested_layer();
+    st.bounds = (hwnd_ != nullptr) ? capture_normal_window_bounds(hwnd_) : core::WindowBounds{};
+    st.chapters_collapsed = note_pane_.chapters_collapsed();
+    return st;
+}
+
+void MainWindow::paint_title_bar(HDC dc,
+                                 const core::MainWindowLayout& layout,
+                                 float scale) const noexcept {
+    const ThemePalette& pal = coordinator_.theme().palette;
+    const RECT title_rc = to_win_rect(layout.title_bar, scale);
+    fill_horizontal_gradient(dc, title_rc,
+                             active_ ? pal.title_active_left : pal.title_inactive_left,
+                             active_ ? pal.title_active_right : pal.title_inactive_right);
+
+    const int title_h = static_cast<int>(title_rc.bottom - title_rc.top);
+    const int icon_draw_px = (title_h > 2) ? std::min(title_h - 2, titlebar_icon_px_) : 0;
+    const int icon_x = title_rc.left + dip_to_px(3.0f, scale);
+    const int icon_y = title_rc.top + (title_h - icon_draw_px) / 2;
+    HICON draw_icon = titlebar_icon_ ? titlebar_icon_.get() : fallback_small_icon_;
+    if (draw_icon != nullptr && icon_draw_px > 0) {
+        ::DrawIconEx(dc, icon_x, icon_y, draw_icon, icon_draw_px, icon_draw_px, 0, nullptr,
+                     DI_NORMAL);
+    }
+
+    HGDIOBJ old_font = ::SelectObject(dc, font_ui_bold_.get());
+    ::SetBkMode(dc, TRANSPARENT);
+    ::SetTextColor(dc, active_ ? pal.title_text : pal.title_inactive_text);
+
+    std::wstring caption = L"Pin Notes";
+    if (const core::NoteRecord* active_rec =
+            coordinator_.store().find(coordinator_.active_note_id());
+        active_rec != nullptr) {
+        if (auto conv = platform::utf8_to_wide(active_rec->title); conv.has_value()) {
+            caption += L" \u2014 ";
+            caption += *conv;
+        }
+    }
+
+    RECT text_rc = title_rc;
+    text_rc.left = icon_x + ((draw_icon != nullptr && icon_draw_px > 0)
+                                 ? (icon_draw_px + dip_to_px(5.0f, scale))
+                                 : dip_to_px(4.0f, scale));
+    text_rc.right = std::max<LONG>(
+        text_rc.left,
+        static_cast<LONG>(title_buttons_[static_cast<std::size_t>(TitleButtonId::LayerNormal)].rect.x -
+                          dip_to_px(6.0f, scale)));
+    if (text_rc.right > text_rc.left) {
+        ::DrawTextW(dc, caption.c_str(), static_cast<int>(caption.size()), &text_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    ::SelectObject(dc, font_ui_.get());
+    ::SetTextColor(dc, pal.text_primary);
+    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
+        const TitleButton& btn = title_buttons_[i];
+        const RECT brc = to_win_rect(btn.rect);
+        const bool is_pressed = (pressed_title_button_ == static_cast<int>(i)) || btn.active;
+        ::FillRect(dc, &brc, brush_chrome_.get());
+        draw_bevel(dc, brc, is_pressed, pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
+                   pen_dark_.get());
+        RECT lrc = brc;
+        if (is_pressed) {
+            ::OffsetRect(&lrc, 1, 1);
+        }
+        ::DrawTextW(dc, btn.label, -1, &lrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    ::SelectObject(dc, old_font);
+}
+
+void MainWindow::paint_left_panel(HDC dc,
+                                  const core::MainWindowLayout& layout,
+                                  float scale) const noexcept {
+    if (!layout.show_left_panel || is_empty_rect(left_panel_px_)) {
+        return;
+    }
+
+    const ThemePalette& pal = coordinator_.theme().palette;
+    ::FillRect(dc, &left_panel_px_, brush_chrome_.get());
+
+    // Header bar with compact File menu button.
+    HGDIOBJ old_font = ::SelectObject(dc, font_ui_.get());
+    ::SetBkMode(dc, TRANSPARENT);
+    ::SetTextColor(dc, pal.text_primary);
+
+    if (!is_empty_rect(btn_file_px_)) {
+        ::FillRect(dc, &btn_file_px_, brush_chrome_.get());
+        draw_bevel(dc, btn_file_px_, pressed_file_btn_, pen_hi_.get(), pen_face_.get(),
+                   pen_sh_.get(), pen_dark_.get());
+        RECT lrc = btn_file_px_;
+        if (pressed_file_btn_) {
+            ::OffsetRect(&lrc, 1, 1);
+        }
+        ::DrawTextW(dc, L"File", 4, &lrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    // Search bar sunken well around child EDIT.
+    if (!is_empty_rect(search_well_px_)) {
+        ::FillRect(dc, &search_well_px_, brush_list_bg_.get());
+        draw_bevel(dc, search_well_px_, true, pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
+                   pen_dark_.get());
+    }
+
+    // Scrollable Temporary Notes + Opened Notes lists (precomputed geometry, visible-row culling).
+    if (!is_empty_rect(left_list_px_)) {
+        ::FillRect(dc, &left_list_px_, brush_list_bg_.get());
+        const int saved_dc = ::SaveDC(dc);
+        ::IntersectClipRect(dc, left_list_px_.left, left_list_px_.top, left_list_px_.right,
+                            left_list_px_.bottom);
+
+        const int sec_h = std::max(18, dip_to_px(kListSectionHeaderDip, scale));
+        const int row_h = std::max(18, dip_to_px(kListRowHeightDip, scale));
+        const int pad_x = dip_to_px(6.0f, scale);
+
+        // Section 1: Temporary Notes header + "+ New" button (drawn only if visible).
+        if (temp_hdr_px_.bottom > left_list_px_.top && temp_hdr_px_.top < left_list_px_.bottom) {
+            ::FillRect(dc, &temp_hdr_px_, brush_chrome_.get());
+            ::SelectObject(dc, font_ui_bold_.get());
+            ::SetTextColor(dc, pal.text_primary);
+            RECT th_text = temp_hdr_px_;
+            th_text.left += pad_x;
+            th_text.right = std::max<LONG>(th_text.left, btn_new_temp_draw_px_.left - 4);
+            ::DrawTextW(dc, L"Temporary Notes", 15, &th_text,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            ::SelectObject(dc, font_ui_.get());
+            if (!is_empty_rect(btn_new_temp_draw_px_)) {
+                ::FillRect(dc, &btn_new_temp_draw_px_, brush_chrome_.get());
+                draw_bevel(dc, btn_new_temp_draw_px_, pressed_new_btn_, pen_hi_.get(),
+                           pen_face_.get(), pen_sh_.get(), pen_dark_.get());
+                RECT nl = btn_new_temp_draw_px_;
+                if (pressed_new_btn_) {
+                    ::OffsetRect(&nl, 1, 1);
+                }
+                ::DrawTextW(dc, L"+ New", 5, &nl,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+        }
+
+        auto draw_note_rows = [&](const std::vector<core::NoteId>& ids, int start_y, bool is_temp) {
+            if (ids.empty()) {
+                RECT empty_rc{left_list_px_.left + pad_x, start_y,
+                              left_list_px_.right - pad_x, start_y + row_h};
+                if (empty_rc.bottom > left_list_px_.top && empty_rc.top < left_list_px_.bottom) {
+                    ::SetTextColor(dc, pal.text_muted);
+                    ::DrawTextW(dc, is_temp ? L"(No temporary notes)" : L"(No opened notes)", -1,
+                                &empty_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+                return;
+            }
+            const int first_vis =
+                std::max(0, (static_cast<int>(left_list_px_.top) - start_y) / row_h);
+            const std::size_t count = ids.size();
+            for (std::size_t i = static_cast<std::size_t>(first_vis); i < count; ++i) {
+                const int ry = start_y + static_cast<int>(i) * row_h;
+                if (ry >= left_list_px_.bottom) {
+                    break;
+                }
+                if (ry + row_h <= left_list_px_.top) {
+                    continue;
+                }
+                const core::NoteRecord* rec = coordinator_.store().find(ids[i]);
+                if (rec == nullptr) {
+                    continue;
+                }
+                const RECT rrc{left_list_px_.left, ry, left_list_px_.right, ry + row_h};
+                const bool selected = (rec->id == coordinator_.active_note_id());
+                if (selected) {
+                    ::FillRect(dc, &rrc, brush_sel_bg_.get());
+                    ::SetTextColor(dc, pal.selection_text);
+                } else {
+                    ::SetTextColor(dc, pal.text_primary);
+                }
+
+                std::wstring label;
+                if (auto conv = platform::utf8_to_wide(rec->title); conv.has_value()) {
+                    label = std::move(*conv);
+                } else {
+                    label = L"Untitled";
+                }
+                if (rec->sync.dirty) {
+                    label += L" *";
+                }
+                if (rec->sync.missing) {
+                    label += L" [Missing]";
+                }
+
+                RECT trc = rrc;
+                trc.left += pad_x;
+                trc.right -= pad_x;
+                ::DrawTextW(dc, label.c_str(), static_cast<int>(label.size()), &trc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+        };
+
+        draw_note_rows(filtered_temp_ids_, temp_hdr_px_.top + sec_h, true);
+
+        // Section 2: Opened Notes header (drawn only if visible).
+        if (open_hdr_px_.bottom > left_list_px_.top && open_hdr_px_.top < left_list_px_.bottom) {
+            ::FillRect(dc, &open_hdr_px_, brush_chrome_.get());
+            ::SelectObject(dc, font_ui_bold_.get());
+            ::SetTextColor(dc, pal.text_primary);
+            RECT oh_text = open_hdr_px_;
+            oh_text.left += pad_x;
+            ::DrawTextW(dc, L"Opened Notes", 12, &oh_text,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            ::SelectObject(dc, font_ui_.get());
+        }
+
+        draw_note_rows(filtered_opened_ids_, open_hdr_px_.top + sec_h, false);
+
+        ::RestoreDC(dc, saved_dc);
+    }
+
+    draw_bevel(dc, left_panel_px_, true, pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
+               pen_dark_.get());
+    ::SelectObject(dc, old_font);
+}
+
+void MainWindow::paint_to_dc(HDC target_dc) {
+    RECT cr{};
+    if (hwnd_ == nullptr || target_dc == nullptr || ::GetClientRect(hwnd_, &cr) == FALSE) {
+        return;
+    }
+    const int width = static_cast<int>(cr.right - cr.left);
+    const int height = static_cast<int>(cr.bottom - cr.top);
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    const bool use_back = ensure_back_buffer(target_dc, width, height);
+    HDC dc = use_back ? back_dc_.get() : target_dc;
+
+    const float scale = get_window_dpi_scale(hwnd_);
+    const bool zoomed = (::IsZoomed(hwnd_) != FALSE);
+    const core::SizeDip client_dip{
+        static_cast<float>(width) / scale,
+        static_cast<float>(height) / scale,
+    };
+    const core::NoteFormat fmt = note_pane_.effective_format(coordinator_.store());
+    const core::ChaptersVisibility chap_vis = note_pane_.chapters_collapsed()
+                                                  ? core::ChaptersVisibility::Collapsed
+                                                  : core::ChaptersVisibility::Expanded;
+    const core::MainWindowLayout layout =
+        compute_win98_main_layout(client_dip, fmt, chap_vis, zoomed);
+
+    // 1. Base Win98 #D4D0C8 chrome fill.
+    ::FillRect(dc, &cr, brush_chrome_.get());
+
+    // 2. Title bar + icon + Layer Mode & system buttons.
+    paint_title_bar(dc, layout, scale);
+
+    // 3. Left Panel (File button, Search well, Temp & Opened lists).
+    paint_left_panel(dc, layout, scale);
+
+    // 4. Embedded NotePaneView (Middle Panel + .md-only Chapters Panel).
+    ensure_dc_render_target();
+    HRESULT d2d_hr = note_pane_.paint(dc, dc_rt_.get(), coordinator_.store());
+    if (d2d_hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+        dc_rt_.reset();
+        ensure_dc_render_target();
+        (void)note_pane_.paint(dc, dc_rt_.get(), coordinator_.store());
+    }
+
+    // 5. Outer 2px raised 3D Win98 window frame when not maximized.
+    if (!zoomed) {
+        draw_bevel(dc, cr, false, pen_hi_.get(), pen_face_.get(), pen_sh_.get(), pen_dark_.get());
+    }
+
+    if (use_back) {
+        ::BitBlt(target_dc, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+    }
+}
+
+int MainWindow::hit_title_button(int x_px, int y_px) const noexcept {
+    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
+        if (contains_px(title_buttons_[i].rect, x_px, y_px)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void MainWindow::trigger_title_button(TitleButtonId id) {
+    switch (id) {
+        case TitleButtonId::LayerNormal:
+            (void)layer_manager_.apply_mode(core::LayerMode::Normal);
+            break;
+        case TitleButtonId::LayerTop:
+            (void)layer_manager_.apply_mode(core::LayerMode::AlwaysOnTop);
+            break;
+        case TitleButtonId::LayerDesktop:
+            (void)layer_manager_.apply_mode(core::LayerMode::DesktopPinned);
+            break;
+        case TitleButtonId::Minimize:
+            ::ShowWindow(hwnd_, SW_MINIMIZE);
+            break;
+        case TitleButtonId::Maximize:
+            ::ShowWindow(hwnd_, ::IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+            break;
+        case TitleButtonId::Close:
+            ::PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+            break;
+        case TitleButtonId::Count:
+            break;
+    }
+    recompute_layout(true);
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+const MainWindow::ListRowHit* MainWindow::hit_list_row(int x_px, int y_px) const noexcept {
+    if (!pt_in_rect(left_list_px_, x_px, y_px)) {
+        return nullptr;
+    }
+    for (const ListRowHit& row : list_row_hits_) {
+        if (pt_in_rect(row.rect_px, x_px, y_px)) {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+bool MainWindow::confirm_yes_no(std::wstring_view title, std::wstring_view msg) const {
+    if (dialog_hooks_.prompt_confirm_yes_no) {
+        return dialog_hooks_.prompt_confirm_yes_no(hwnd_, title, msg);
+    }
+    std::wstring t(title);
+    std::wstring m(msg);
+    return ::MessageBoxW(hwnd_, m.c_str(), t.c_str(), MB_YESNO | MB_ICONQUESTION) == IDYES;
+}
+
+int MainWindow::prompt_save_discard_cancel(std::wstring_view title, std::wstring_view msg) const {
+    if (dialog_hooks_.prompt_save_discard_cancel) {
+        return dialog_hooks_.prompt_save_discard_cancel(hwnd_, title, msg);
+    }
+    std::wstring t(title);
+    std::wstring m(msg);
+    return ::MessageBoxW(hwnd_, m.c_str(), t.c_str(), MB_YESNOCANCEL | MB_ICONWARNING);
+}
+
+std::optional<std::wstring> MainWindow::pick_open_file_path() const {
+    if (dialog_hooks_.pick_open_file) {
+        return dialog_hooks_.pick_open_file(hwnd_);
+    }
+    std::wstring buf(32768, L'\0');
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter =
+        L"Markdown & Text (*.md;*.txt)\0*.md;*.txt\0Markdown (*.md)\0*.md\0Text (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(buf.size());
+    ofn.Flags = OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_FILEMUSTEXIST;
+    if (::GetOpenFileNameW(&ofn) == FALSE) {
+        return std::nullopt;
+    }
+    buf.resize(std::wcslen(buf.c_str()));
+    return buf;
+}
+
+std::optional<std::wstring> MainWindow::pick_save_file_path(
+    std::wstring_view suggested_name) const {
+    if (dialog_hooks_.pick_save_file) {
+        return dialog_hooks_.pick_save_file(hwnd_, suggested_name);
+    }
+    std::wstring buf(32768, L'\0');
+    const std::size_t copy_len = std::min(suggested_name.size(), buf.size() - 1);
+    std::copy_n(suggested_name.data(), copy_len, buf.data());
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter =
+        L"Markdown (*.md)\0*.md\0Text (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(buf.size());
+    ofn.lpstrDefExt = L"md";
+    ofn.Flags = OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_OVERWRITEPROMPT;
+    if (::GetSaveFileNameW(&ofn) == FALSE) {
+        return std::nullopt;
+    }
+    buf.resize(std::wcslen(buf.c_str()));
+    return buf;
+}
+
+void MainWindow::action_new_temporary_note() {
+    const core::NoteId id = coordinator_.create_temporary_note();
+    if (id != core::kInvalidNoteId) {
+        select_note(id);
+    }
+}
+
+void MainWindow::action_open_file() {
+    const auto path = pick_open_file_path();
+    if (!path.has_value() || path->empty()) {
+        return;
+    }
+    const OpenFileOutcome res = coordinator_.open_file_from_wide_path(*path);
+    if (res.status == OpenFileStatus::Ok || res.status == OpenFileStatus::AlreadyOpen) {
+        select_note(res.note_id);
+    } else if (res.status == OpenFileStatus::InvalidUtf8) {
+        coordinator_.notify_user_message(
+            hwnd_, L"Pin Notes — Open File",
+            L"The selected file is not valid UTF-8 and could not be opened.",
+            MB_OK | MB_ICONWARNING);
+    } else {
+        coordinator_.notify_user_message(
+            hwnd_, L"Pin Notes — Open File",
+            L"Could not open the selected file.", MB_OK | MB_ICONWARNING);
+    }
+}
+
+bool MainWindow::action_save_note(core::NoteId id) {
+    if (id == core::kInvalidNoteId) {
+        return false;
+    }
+    const SaveNoteOutcome res = coordinator_.save_note(id);
+    if (res.status == SaveNoteStatus::Saved) {
+        return true;
+    }
+    if (res.status == SaveNoteStatus::NeedsSaveAs) {
+        return action_save_note_as(id);
+    }
+    coordinator_.notify_user_message(
+        hwnd_, L"Pin Notes — Save", L"Failed to save the note to disk.", MB_OK | MB_ICONERROR);
+    return false;
+}
+
+bool MainWindow::action_save_note_as(core::NoteId id) {
+    const core::NoteRecord* rec = coordinator_.store().find(id);
+    if (rec == nullptr) {
+        return false;
+    }
+    const bool is_temp = (rec->kind == core::NoteKind::Temporary);
+    const std::wstring_view confirm_msg =
+        is_temp ? L"Promote this Temporary Note to an Opened Note via Save As?"
+                : L"Save this note to a new file path and rebind it in place?";
+    if (!confirm_yes_no(L"Pin Notes — Save As", confirm_msg)) {
+        return false;
+    }
+
+    std::wstring suggested = L"note.md";
+    if (auto conv = platform::utf8_to_wide(rec->title); conv.has_value() && !conv->empty()) {
+        suggested = std::move(*conv);
+    }
+    const auto dest_wide = pick_save_file_path(suggested);
+    if (!dest_wide.has_value() || dest_wide->empty()) {
+        return false;
+    }
+    const auto dest_utf8 = platform::wide_to_utf8(*dest_wide);
+    if (!dest_utf8.has_value() || dest_utf8->empty()) {
+        return false;
+    }
+
+    if (const auto collision = coordinator_.preview_save_as_collision(id, *dest_utf8);
+        collision.has_value()) {
+        if (!confirm_yes_no(
+                L"Pin Notes — Replace Tracked Note",
+                L"That destination file is already open in Pin Notes. Overwrite and merge onto it?")) {
+            return false;
+        }
+    }
+
+    const SaveAsOutcome res = coordinator_.save_note_as(id, *dest_utf8);
+    if (!res.ok) {
+        coordinator_.notify_user_message(
+            hwnd_, L"Pin Notes — Save As", L"Failed to save the note to the selected path.",
+            MB_OK | MB_ICONERROR);
+        return false;
+    }
+    return true;
+}
+
+bool MainWindow::action_close_opened_note(core::NoteId id) {
+    const core::NoteRecord* rec = coordinator_.store().find(id);
+    if (rec == nullptr || rec->kind != core::NoteKind::Opened) {
+        return false;
+    }
+    if (rec->sync.dirty) {
+        const int choice = prompt_save_discard_cancel(
+            L"Pin Notes — Unsaved Changes",
+            L"This note has unsaved changes.\n\nYes = Save, No = Discard, Cancel = Keep Open");
+        if (choice == IDCANCEL) {
+            return false;
+        }
+        if (choice == IDYES && !action_save_note(id)) {
+            return false;
+        }
+    }
+    return coordinator_.close_opened_note(id);
+}
+
+void MainWindow::action_delete_temporary_note(core::NoteId id) {
+    const core::NoteRecord* rec = coordinator_.store().find(id);
+    if (rec == nullptr || rec->kind != core::NoteKind::Temporary) {
+        return;
+    }
+    if (!confirm_yes_no(L"Pin Notes — Delete Temporary Note",
+                        L"Permanently delete this Temporary Note?")) {
+        return;
+    }
+    (void)coordinator_.delete_temporary_note(id);
+}
+
+void MainWindow::show_file_menu() {
+    platform::UniqueHMenu menu(::CreatePopupMenu());
+    if (!menu) {
+        return;
+    }
+    const core::NoteId active_id = coordinator_.active_note_id();
+    const bool has_active = (coordinator_.store().find(active_id) != nullptr);
+    const bool startup_on = coordinator_.is_run_on_startup_enabled();
+
+    ::AppendMenuW(menu.get(), MF_STRING, kCmdFileNewTemp, L"New Temporary Note\tCtrl+N");
+    ::AppendMenuW(menu.get(), MF_STRING, kCmdFileOpen, L"Open...\tCtrl+O");
+    ::AppendMenuW(menu.get(), MF_STRING | (has_active ? 0u : MF_GRAYED), kCmdFileSave,
+                  L"Save\tCtrl+S");
+    ::AppendMenuW(menu.get(), MF_STRING | (has_active ? 0u : MF_GRAYED), kCmdFileSaveAs,
+                  L"Save As...\tCtrl+Shift+S");
+    ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu.get(), MF_STRING | (startup_on ? MF_CHECKED : MF_UNCHECKED),
+                  kCmdFileRunOnStartup, L"Run on Startup");
+    ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu.get(), MF_STRING, kCmdFileQuit, L"Quit");
+
+    POINT pt{btn_file_px_.left, btn_file_px_.bottom};
+    ::ClientToScreen(hwnd_, &pt);
+    const UINT cmd = static_cast<UINT>(::TrackPopupMenuEx(
+        menu.get(), TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x, pt.y, hwnd_, nullptr));
+
+    switch (cmd) {
+        case kCmdFileNewTemp:
+            action_new_temporary_note();
+            break;
+        case kCmdFileOpen:
+            action_open_file();
+            break;
+        case kCmdFileSave:
+            (void)action_save_note(active_id);
+            break;
+        case kCmdFileSaveAs:
+            (void)action_save_note_as(active_id);
+            break;
+        case kCmdFileRunOnStartup:
+            (void)coordinator_.toggle_run_on_startup(hwnd_);
+            break;
+        case kCmdFileQuit:
+            (void)request_quit();
+            break;
+        default:
+            break;
+    }
+}
+
+void MainWindow::show_note_context_menu(core::NoteId note_id,
+                                        bool is_temp,
+                                        int screen_x,
+                                        int screen_y) {
+    platform::UniqueHMenu menu(::CreatePopupMenu());
+    if (!menu) {
+        return;
+    }
+    ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxOpenWindow, L"Open as Window");
+    if (is_temp) {
+        ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxRename, L"Rename...");
+        ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxSaveAs, L"Save As...");
+        ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxDelete, L"Delete...");
+    } else {
+        ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxSave, L"Save");
+        ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxSaveAs, L"Save As...");
+        ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxClose, L"Close Note");
+    }
+
+    const UINT cmd = static_cast<UINT>(::TrackPopupMenuEx(
+        menu.get(), TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+        screen_x, screen_y, hwnd_, nullptr));
+
+    switch (cmd) {
+        case kCmdCtxOpenWindow:
+            coordinator_.request_open_or_focus_popout(note_id);
+            break;
+        case kCmdCtxRename:
+            begin_inline_rename(note_id);
+            break;
+        case kCmdCtxSave:
+            (void)action_save_note(note_id);
+            break;
+        case kCmdCtxSaveAs:
+            (void)action_save_note_as(note_id);
+            break;
+        case kCmdCtxDelete:
+            action_delete_temporary_note(note_id);
+            break;
+        case kCmdCtxClose:
+            (void)action_close_opened_note(note_id);
+            break;
+        default:
+            break;
+    }
+}
+
+LRESULT CALLBACK MainWindow::rename_edit_subclass_proc(HWND hwnd,
+                                                       UINT msg,
+                                                       WPARAM wparam,
+                                                       LPARAM lparam) {
+    auto* self = reinterpret_cast<MainWindow*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self != nullptr) {
+        if (msg == WM_KEYDOWN) {
+            if (wparam == VK_RETURN) {
+                self->commit_inline_rename(true);
+                return 0;
+            }
+            if (wparam == VK_ESCAPE) {
+                self->commit_inline_rename(false);
+                return 0;
+            }
+        }
+        if (self->rename_orig_proc_ != nullptr) {
+            return ::CallWindowProcW(self->rename_orig_proc_, hwnd, msg, wparam, lparam);
+        }
+    }
+    return ::DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+void MainWindow::begin_inline_rename(core::NoteId note_id) {
+    const core::NoteRecord* rec = coordinator_.store().find(note_id);
+    if (rec == nullptr || rec->kind != core::NoteKind::Temporary) {
+        return;
+    }
+    std::wstring current_w;
+    if (auto conv = platform::utf8_to_wide(rec->title); conv.has_value()) {
+        current_w = std::move(*conv);
+    }
+
+    if (dialog_hooks_.prompt_rename) {
+        if (auto next = dialog_hooks_.prompt_rename(hwnd_, current_w);
+            next.has_value() && !next->empty()) {
+            if (auto u8 = platform::wide_to_utf8(*next); u8.has_value()) {
+                (void)coordinator_.rename_temporary_note(note_id, *u8);
+            }
+        }
+        return;
+    }
+
+    commit_inline_rename(false);
+    RECT row_rc = left_list_px_;
+    row_rc.bottom = std::min(row_rc.bottom, row_rc.top + 24);
+    for (const ListRowHit& hit : list_row_hits_) {
+        if (hit.note_id == note_id) {
+            row_rc = hit.rect_px;
+            break;
+        }
+    }
+
+    rename_edit_ = ::CreateWindowExW(
+        0, L"EDIT", current_w.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_LEFT | ES_AUTOHSCROLL,
+        row_rc.left + 2, row_rc.top,
+        std::max<int>(40, static_cast<int>(row_rc.right - row_rc.left) - 4),
+        std::max<int>(18, static_cast<int>(row_rc.bottom - row_rc.top)),
+        hwnd_, reinterpret_cast<HMENU>(static_cast<std::uintptr_t>(kRenameEditControlId)),
+        instance_, nullptr);
+    if (rename_edit_ == nullptr) {
+        return;
+    }
+    renaming_note_id_ = note_id;
+    if (font_ui_) {
+        ::SendMessageW(rename_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_.get()), TRUE);
+    }
+    ::SetWindowLongPtrW(rename_edit_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    rename_orig_proc_ = reinterpret_cast<WNDPROC>(::SetWindowLongPtrW(
+        rename_edit_, GWLP_WNDPROC,
+        reinterpret_cast<LONG_PTR>(&MainWindow::rename_edit_subclass_proc)));
+    ::SetFocus(rename_edit_);
+    ::SendMessageW(rename_edit_, EM_SETSEL, 0, -1);
+}
+
+void MainWindow::commit_inline_rename(bool apply) {
+    if (rename_edit_ == nullptr) {
+        renaming_note_id_ = core::kInvalidNoteId;
+        return;
+    }
+    HWND edit = rename_edit_;
+    const core::NoteId target_id = renaming_note_id_;
+    rename_edit_ = nullptr;
+    renaming_note_id_ = core::kInvalidNoteId;
+
+    std::wstring text;
+    if (apply && target_id != core::kInvalidNoteId) {
+        const int len = ::GetWindowTextLengthW(edit);
+        if (len > 0) {
+            text.resize(static_cast<std::size_t>(len) + 1u);
+            const int got = ::GetWindowTextW(edit, text.data(), len + 1);
+            text.resize(static_cast<std::size_t>(std::max(0, got)));
+        }
+    }
+
+    if (rename_orig_proc_ != nullptr) {
+        ::SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(rename_orig_proc_));
+        rename_orig_proc_ = nullptr;
+    }
+    ::SetWindowLongPtrW(edit, GWLP_USERDATA, 0);
+    ::DestroyWindow(edit);
+
+    if (apply && !text.empty() && target_id != core::kInvalidNoteId) {
+        if (auto u8 = platform::wide_to_utf8(text); u8.has_value() && !core::is_blank_utf8(*u8)) {
+            (void)coordinator_.rename_temporary_note(target_id, *u8);
+        }
+    }
+}
+
+void MainWindow::handle_drop_files(HDROP hdrop) {
+    ScopedDropFinish guard{hdrop};
+    if (hdrop == nullptr) {
+        return;
+    }
+    const UINT count = ::DragQueryFileW(hdrop, 0xFFFFFFFFu, nullptr, 0);
+    core::NoteId last_opened = core::kInvalidNoteId;
+    for (UINT i = 0; i < count; ++i) {
+        const UINT len = ::DragQueryFileW(hdrop, i, nullptr, 0);
+        if (len == 0) {
+            continue;
+        }
+        std::wstring path(static_cast<std::size_t>(len) + 1u, L'\0');
+        const UINT got = ::DragQueryFileW(hdrop, i, path.data(), len + 1u);
+        if (got == 0) {
+            continue;
+        }
+        path.resize(static_cast<std::size_t>(got));
+
+        const DWORD attrs = ::GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            continue;
+        }
+        if (!has_supported_note_extension(path)) {
+            continue;
+        }
+        const OpenFileOutcome res = coordinator_.open_file_from_wide_path(path);
+        if (res.status == OpenFileStatus::Ok || res.status == OpenFileStatus::AlreadyOpen) {
+            last_opened = res.note_id;
+        }
+    }
+    if (last_opened != core::kInvalidNoteId) {
+        select_note(last_opened);
+    }
+}
+
+bool MainWindow::translate_shortcut_message(const MSG& msg) {
+    if (hwnd_ == nullptr || msg.message != WM_KEYDOWN) {
+        return false;
+    }
+    if (msg.hwnd != hwnd_ && ::IsChild(hwnd_, msg.hwnd) == FALSE) {
+        return false;
+    }
+    auto query_key = [&](int vk) -> SHORT {
+        return dialog_hooks_.get_key_state ? dialog_hooks_.get_key_state(vk) : ::GetKeyState(vk);
+    };
+    const bool ctrl = (query_key(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (query_key(VK_SHIFT) & 0x8000) != 0;
+    const bool alt = (query_key(VK_MENU) & 0x8000) != 0;
+    if (!ctrl || alt) {
+        return false;
+    }
+    const bool is_repeat = (static_cast<std::uintptr_t>(msg.lParam) & (std::uintptr_t{1} << 30)) != 0;
+    if (is_repeat) {
+        return false;
+    }
+    return handle_shortcut(msg.wParam, ctrl, shift);
+}
+
+bool MainWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
+    if (!ctrl) {
+        return false;
+    }
+    if (!shift) {
+        switch (vk) {
+            case 'N':
+                action_new_temporary_note();
+                return true;
+            case 'O':
+                action_open_file();
+                return true;
+            case 'S':
+                (void)action_save_note(coordinator_.active_note_id());
+                return true;
+            case 'W':
+                (void)action_close_opened_note(coordinator_.active_note_id());
+                return true;
+            case 'E':
+                note_pane_.toggle_edit_mode(coordinator_.store());
+                if (hwnd_ != nullptr) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return true;
+            case 'F':
+                if (search_edit_ != nullptr) {
+                    ::SetFocus(search_edit_);
+                    ::SendMessageW(search_edit_, EM_SETSEL, 0, -1);
+                }
+                return true;
+            case VK_OEM_5:  // Ctrl+\ toggles Chapters Panel on .md notes only.
+                note_pane_.toggle_chapters_collapsed(coordinator_.store());
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    if (vk == 'S') {
+        (void)action_save_note_as(coordinator_.active_note_id());
+        return true;
+    }
+    if (vk == 'L') {
+        (void)layer_manager_.cycle_mode();
+        recompute_layout(true);
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return true;
+    }
+    return false;
+}
+
+LRESULT CALLBACK MainWindow::static_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    MainWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+        self = static_cast<MainWindow*>(cs->lpCreateParams);
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        if (self != nullptr) {
+            self->hwnd_ = hwnd;
+            self->layer_manager_.set_hwnd(hwnd);
+        }
+    } else {
+        self = reinterpret_cast<MainWindow*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (self != nullptr) {
+        return self->wnd_proc(hwnd, msg, wparam, lparam);
+    }
+    return ::DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (taskbar_created_msg_ != 0 && msg == taskbar_created_msg_) {
+        (void)layer_manager_.on_explorer_restarted();
+        if (coordinator_.tray_enabled()) {
+            (void)coordinator_.tray_controller().on_taskbar_created();
+        }
+        recompute_layout(true);
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    if (single_instance_wakeup_msg_ != 0 && msg == single_instance_wakeup_msg_) {
+        restore_or_focus();
+        return 0;
+    }
+
+    if (coordinator_.tray_controller().is_active() &&
+        coordinator_.tray_controller().callback_message() != 0 &&
+        msg == coordinator_.tray_controller().callback_message()) {
+        const platform::TrayCallbackResult cb =
+            platform::TrayController::classify_tray_callback(lparam);
+        if (cb == platform::TrayCallbackResult::OpenRequested) {
+            restore_or_focus();
+        } else if (cb == platform::TrayCallbackResult::ContextMenuRequested) {
+            const bool startup_on = coordinator_.is_run_on_startup_enabled();
+            const platform::TrayMenuAction action =
+                coordinator_.tray_controller().show_context_menu(hwnd, startup_on);
+            switch (action) {
+                case platform::TrayMenuAction::Open:
+                    restore_or_focus();
+                    break;
+                case platform::TrayMenuAction::ToggleRunOnStartup:
+                    (void)coordinator_.toggle_run_on_startup(hwnd);
+                    break;
+                case platform::TrayMenuAction::Quit:
+                    (void)request_quit();
+                    break;
+                case platform::TrayMenuAction::None:
+                    break;
+            }
+        }
+        return 0;
+    }
+
+    if (coordinator_.file_watcher().is_running() &&
+        coordinator_.file_watcher().notify_message() != 0 &&
+        msg == coordinator_.file_watcher().notify_message()) {
+        ::SetTimer(hwnd, kFileWatcherDebounceTimerId, platform::kDefaultFileWatcherDebounceMs,
+                   nullptr);
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_CLOSE:
+            if (!allow_quit_) {
+                if (coordinator_.tray_enabled() && !coordinator_.tray_controller().is_active()) {
+                    (void)coordinator_.tray_controller().on_taskbar_created();
+                }
+                if (coordinator_.tray_controller().is_active()) {
+                    layer_manager_.set_visible(false);
+                    ::ShowWindow(hwnd, SW_HIDE);
+                    return 0;
+                }
+                (void)request_quit();
+                return 0;
+            }
+            ::DestroyWindow(hwnd);
+            return 0;
+
+        case WM_TIMER:
+            if (wparam == kFileWatcherDebounceTimerId || wparam == kFileWatcherRetryTimerId) {
+                ::KillTimer(hwnd, wparam);
+                const WatcherProcessResult res =
+                    coordinator_.process_file_watcher_events(coordinator_.current_time_ms());
+                refresh_watcher_banner();
+                if (res.needs_retry && wparam == kFileWatcherDebounceTimerId) {
+                    ::SetTimer(hwnd, kFileWatcherRetryTimerId, 200, nullptr);
+                }
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+
+        case WM_DROPFILES:
+            handle_drop_files(reinterpret_cast<HDROP>(wparam));
+            return 0;
+
+        case WM_COMMAND: {
+            const UINT ctrl_id = LOWORD(wparam);
+            const UINT notify = HIWORD(wparam);
+            if (ctrl_id == kSearchEditControlId && notify == EN_CHANGE && search_edit_ != nullptr) {
+                const int len = ::GetWindowTextLengthW(search_edit_);
+                std::wstring query_w;
+                if (len > 0) {
+                    query_w.resize(static_cast<std::size_t>(len) + 1u);
+                    const int got = ::GetWindowTextW(search_edit_, query_w.data(), len + 1);
+                    query_w.resize(static_cast<std::size_t>(std::max(0, got)));
+                }
+                if (auto u8 = platform::wide_to_utf8(query_w); u8.has_value()) {
+                    search_query_utf8_ = std::move(*u8);
+                } else {
+                    search_query_utf8_.clear();
+                }
+                left_scroll_y_px_ = 0;
+                refresh_filtered_lists();
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (ctrl_id == kRenameEditControlId && notify == EN_KILLFOCUS) {
+                commit_inline_rename(true);
+                return 0;
+            }
+            if (note_pane_.handle_command(wparam, lparam)) {
+                return 0;
+            }
+            break;
+        }
+
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = reinterpret_cast<HDC>(wparam);
+            ::SetTextColor(hdc, coordinator_.theme().palette.text_primary);
+            ::SetBkColor(hdc, coordinator_.theme().palette.list_bg);
+            return reinterpret_cast<LRESULT>(brush_list_bg_.get());
+        }
+
+        case WM_NCCALCSIZE:
+            return handle_nc_calc_size(hwnd, wparam, lparam);
+
+        case WM_NCHITTEST: {
+            const bool zoomed = (::IsZoomed(hwnd) != FALSE);
+            const Win98ChromeMetrics cm = win98_chrome_metrics(zoomed);
+            core::ChromeHitConfig cfg{};
+            cfg.resize_border_dip = kResizeBorderDip;
+            cfg.caption_height_dip = cm.caption_height_dip;
+            cfg.dpi_scale = get_window_dpi_scale(hwnd);
+            cfg.maximized = zoomed;
+            return handle_nc_hit_test(hwnd, lparam, cfg, interactive_caption_rects_);
+        }
+
+        case WM_DPICHANGED: {
+            if (lparam == 0) {
+                return 0;
+            }
+            const UINT new_dpi = HIWORD(wparam);
+            const float new_scale = (new_dpi != 0u) ? (static_cast<float>(new_dpi) / 96.0f)
+                                                    : get_window_dpi_scale(hwnd);
+            rebuild_gdi_resources(new_scale);
+            reload_titlebar_icon(new_scale);
+            note_pane_.set_dpi_scale(new_scale);
+            handle_dpi_changed(hwnd, lparam);
+            recompute_layout(true);
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_WINDOWPOSCHANGING:
+            layer_manager_.handle_window_pos_changing(reinterpret_cast<WINDOWPOS*>(lparam));
+            return ::DefWindowProcW(hwnd, msg, wparam, lparam);
+
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+            if (mmi != nullptr) {
+                const float scale = get_window_dpi_scale(hwnd);
+                mmi->ptMinTrackSize.x = dip_to_px(static_cast<float>(kMinWindowWidthDip), scale);
+                mmi->ptMinTrackSize.y = dip_to_px(static_cast<float>(kMinWindowHeightDip), scale);
+
+                HMONITOR mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (mon != nullptr && ::GetMonitorInfoW(mon, &mi) != FALSE) {
+                    mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                    mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                    mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                    mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+                }
+            }
+            return 0;
+        }
+
+        case WM_SIZE:
+            if (wparam == SIZE_MINIMIZED) {
+                return 0;
+            }
+            recompute_layout(true);
+            ::RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+            return 0;
+
+        case WM_EXITSIZEMOVE: {
+            RECT cr{};
+            if (back_dib_ && ::GetClientRect(hwnd, &cr) != FALSE) {
+                const int cw = static_cast<int>(cr.right - cr.left);
+                const int ch = static_cast<int>(cr.bottom - cr.top);
+                if (back_width_ - cw > 256 || back_height_ - ch > 256) {
+                    release_back_buffer();
+                }
+            }
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_ACTIVATE:
+            active_ = (LOWORD(wparam) != WA_INACTIVE);
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lparam) == HTCLIENT) {
+                POINT pt{};
+                if (::GetCursorPos(&pt) != FALSE && ::ScreenToClient(hwnd, &pt) != FALSE) {
+                    if (note_pane_.wants_hand_cursor(coordinator_.store(), pt.x, pt.y)) {
+                        ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+            }
+            break;
+
+        case WM_LBUTTONDOWN: {
+            const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+            const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            commit_inline_rename(true);
+
+            pressed_title_button_ = hit_title_button(x, y);
+            if (pressed_title_button_ >= 0) {
+                ::SetCapture(hwnd);
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (pt_in_rect(btn_file_px_, x, y)) {
+                pressed_file_btn_ = true;
+                ::SetCapture(hwnd);
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (pt_in_rect(left_list_px_, x, y) && pt_in_rect(btn_new_temp_px_, x, y)) {
+                pressed_new_btn_ = true;
+                ::SetCapture(hwnd);
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (const ListRowHit* row = hit_list_row(x, y); row != nullptr) {
+                select_note(row->note_id);
+                return 0;
+            }
+            if (note_pane_.handle_lbutton_down(coordinator_.store(), x, y)) {
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_MOUSEMOVE: {
+            const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+            const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            if (note_pane_.handle_mouse_move(coordinator_.store(), x, y)) {
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_LBUTTONUP: {
+            const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+            const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            if (pressed_title_button_ >= 0) {
+                const int idx = pressed_title_button_;
+                pressed_title_button_ = -1;
+                ::ReleaseCapture();
+                if (hit_title_button(x, y) == idx) {
+                    trigger_title_button(title_buttons_[static_cast<std::size_t>(idx)].id);
+                } else {
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (pressed_file_btn_) {
+                pressed_file_btn_ = false;
+                ::ReleaseCapture();
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                if (pt_in_rect(btn_file_px_, x, y)) {
+                    show_file_menu();
+                }
+                return 0;
+            }
+            if (pressed_new_btn_) {
+                pressed_new_btn_ = false;
+                ::ReleaseCapture();
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                if (pt_in_rect(left_list_px_, x, y) && pt_in_rect(btn_new_temp_px_, x, y)) {
+                    action_new_temporary_note();
+                }
+                return 0;
+            }
+            if (note_pane_.handle_lbutton_up(coordinator_.store(), x, y)) {
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_RBUTTONUP: {
+            const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+            const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            if (const ListRowHit* row = hit_list_row(x, y); row != nullptr) {
+                const core::NoteId nid = row->note_id;
+                const bool is_temp = row->is_temp;
+                select_note(nid);
+                POINT pt{x, y};
+                ::ClientToScreen(hwnd, &pt);
+                show_note_context_menu(nid, is_temp, pt.x, pt.y);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_MOUSEWHEEL: {
+            POINT pt{static_cast<int>(static_cast<short>(LOWORD(lparam))),
+                     static_cast<int>(static_cast<short>(HIWORD(lparam)))};
+            ::ScreenToClient(hwnd, &pt);
+            const int delta = GET_WHEEL_DELTA_WPARAM(wparam);
+            if (pt_in_rect(left_list_px_, pt.x, pt.y)) {
+                const float scale = get_window_dpi_scale(hwnd);
+                const int step = dip_to_px(36.0f, scale);
+                left_scroll_y_px_ -= (delta / WHEEL_DELTA) * step;
+                recompute_left_panel_layout(scale);
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (note_pane_.handle_mouse_wheel(coordinator_.store(), pt.x, pt.y, delta)) {
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_CAPTURECHANGED:
+            pressed_title_button_ = -1;
+            pressed_file_btn_ = false;
+            pressed_new_btn_ = false;
+            note_pane_.handle_capture_changed();
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = ::BeginPaint(hwnd, &ps);
+            paint_to_dc(dc);
+            ::EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_DESTROY:
+            coordinator_.cache_main_window_state(capture_window_state());
+            ::KillTimer(hwnd, kFileWatcherDebounceTimerId);
+            ::KillTimer(hwnd, kFileWatcherRetryTimerId);
+            if (store_sub_id_ != core::kInvalidSubscriptionId) {
+                coordinator_.store().unsubscribe(store_sub_id_);
+                store_sub_id_ = core::kInvalidSubscriptionId;
+            }
+            commit_inline_rename(false);
+            note_pane_.destroy();
+            search_edit_ = nullptr;
+            layer_manager_.set_visible(false);
+            hwnd_ = nullptr;
+            if (allow_quit_) {
+                ::PostQuitMessage(0);
+            }
+            return 0;
+
+        default:
+            break;
+    }
+
+    return ::DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+}  // namespace pin_notes::ui

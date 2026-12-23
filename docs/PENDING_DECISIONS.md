@@ -1,6 +1,6 @@
 # Pending Decisions (Human-Agency Parking Lot)
 
-**Next ID:** DEC-020
+**Next ID:** DEC-024
 
 Open creative, visual, UX, and product-direction decisions reserved for human direction. Autonomous workflows (**Foundry**, Councils) must **never** guess or hardcode assumptions in these areas until resolved here.
 
@@ -45,3 +45,23 @@ Open creative, visual, UX, and product-direction decisions reserved for human di
   - **Area / Seam:** `src/ui/NoteEditorHost.cpp`, Stage 3.4 `MainWindow`/`PopOutWindow`
   - **What's Ready:** Plain-text `RICHEDIT50W` applies `Theme::palette.surface`, `text_primary`, word wrap, and `>= 16px` `IBM Plex` font matching `MarkdownRenderer`.
   - **Human Action Needed:** Visually inspect internal padding (`EM_SETRECT`), scrollbar feel, and View↔Edit line-height alignment during live desktop playtest.
+
+- **`DEC-020` `[FEEL/UX]` — Temporary Note Per-Keystroke Atomic Write vs. Debounced Auto-Save**
+  - **Area / Seam:** `src/ui/AppCoordinator.cpp` (`AppCoordinator::edit_note_body`)
+  - **What's Ready:** `edit_note_body` performs crash-safe immediate `core::save_temp_note` per keystroke.
+  - **Human Action Needed:** Decide after live playtest whether to keep immediate atomic temp-note persistence or add a ~250–500 ms debounce + flush on switch/quit for large Temporary Notes.
+
+- **`DEC-021` `[FEEL/UX]` — Visible Desktop-Pinned Startup Flash & Auto-Focus on New Blank Temporary Note**
+  - **Area / Seam:** `src/ui/MainWindow.cpp`, `src/ui/NotePaneView.cpp`
+  - **What's Ready:** Hidden startup preserves persisted `LayerMode`, and new blank Temporary Notes auto-open in Edit Mode.
+  - **Human Action Needed:** Confirm during live playtest whether (1) visible Desktop-Pinned startup should apply layer mode before `ShowWindow` to eliminate any brief taskbar flash, and (2) `Ctrl+N` / `+ New` should immediately `SetFocus` into `RICHEDIT50W`.
+
+- **`DEC-022` `[DIRECTION]` — Session Manifest Overwrite Policy on Quit After `Corrupt`/`UnsupportedVersion` Load**
+  - **Area / Seam:** `src/ui/AppCoordinator.cpp`, `src/ui/MainWindow.cpp`
+  - **What's Ready:** Startup avoids clobbering disk files when `core::load_session()` returns `UnsupportedVersion`, `Corrupt`, or `IoError`.
+  - **Human Action Needed:** Decide whether `UnsupportedVersion` or `Corrupt` `session.ini` should remain read-only (or be backed up) on normal quit instead of saving the fallback session over it.
+
+- **`DEC-023` `[FEEL/UX]` — Inline Rename `EDIT` Behavior During Left Panel Scroll**
+  - **Area / Seam:** `src/ui/MainWindow.cpp`
+  - **What's Ready:** Inline rename commits on Enter/blur/quit and cancels on Escape safely.
+  - **Human Action Needed:** Confirm whether scrolling the Left Panel while inline rename is active should commit/cancel or reposition `rename_edit_`.
