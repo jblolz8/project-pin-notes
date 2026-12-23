@@ -9,6 +9,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <d2d1.h>
 #include <dwrite.h>
 
 #include <algorithm>
@@ -175,6 +176,16 @@ private:
     ATOM atom_ = 0;
     HWND hwnd_ = nullptr;
 };
+
+inline platform::UniqueComPtr<ID2D1Factory> create_d2d_factory() noexcept {
+    platform::UniqueComPtr<ID2D1Factory> factory{};
+    const HRESULT hr = ::D2D1CreateFactory(
+        D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, factory.put_void());
+    if (FAILED(hr) || !factory) {
+        return {};
+    }
+    return factory;
+}
 
 inline platform::UniqueComPtr<IDWriteFactory> create_dwrite_factory() noexcept {
     platform::UniqueComPtr<IUnknown> raw{};
