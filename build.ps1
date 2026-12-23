@@ -34,6 +34,33 @@ foreach ($Root in $CheckedRoots) {
     }
 }
 
+function Test-ObjStale {
+    param(
+        [string]$SrcPath,
+        [string]$ObjPath,
+        [string]$DepPath
+    )
+    if (-not (Test-Path $ObjPath)) { return $true }
+    $ObjTime = (Get-Item $ObjPath).LastWriteTimeUtc
+    if ((Get-Item $SrcPath).LastWriteTimeUtc -gt $ObjTime) { return $true }
+    if (-not (Test-Path $DepPath)) { return $true }
+
+    # Parse GCC -MMD .d rule: "<target>: <dep1> <dep2> ..." (match ': ' so Windows drive 'C:' is skipped)
+    $RawDep = ((Get-Content -Raw $DepPath) -replace "\\\r?\n", " ")
+    $FirstLine = ($RawDep -split "\r?\n")[0]
+    $SepIdx = $FirstLine.IndexOf(": ")
+    if ($SepIdx -lt 0) { return $true }
+    $DepsPart = $FirstLine.Substring($SepIdx + 2)
+    $Tokens = [regex]::Matches($DepsPart, '(?:\\ |[^\s])+')
+    foreach ($Tok in $Tokens) {
+        $DepFile = ($Tok.Value -replace '\\ ', ' ') -replace '\\:', ':'
+        if ($DepFile -eq "") { continue }
+        if (-not (Test-Path $DepFile)) { return $true }
+        if ((Get-Item $DepFile).LastWriteTimeUtc -gt $ObjTime) { return $true }
+    }
+    return $false
+}
+
 # 2. Compile vendored md4c.c once into cached build/obj/md4c.o (C11, no -Werror)
 $Md4cDir = Join-Path $RepoRoot "third_party\md4c"
 $Md4cC = Join-Path $Md4cDir "md4c.c"
@@ -56,7 +83,7 @@ if ($NeedMd4c) {
     }
 }
 
-# 3. Build & run headless C++20 core tests
+# 3. Build & run headless C++20 core tests with per-file .o + .d header dependency caching
 if ($Test -or (-not $Clean)) {
     $CoreCpp = @(Get-ChildItem -Path (Join-Path $RepoRoot "src\core") -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
     $TestCpp = @(Get-ChildItem -Path (Join-Path $RepoRoot "tests") -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
@@ -66,8 +93,7 @@ if ($Test -or (-not $Clean)) {
         exit 1
     }
 
-    $TestExe = Join-Path $BuildDir "pin_notes_tests.exe"
-    $GppArgs = @(
+    $CommonCompileFlags = @(
         "-std=c++20",
         "-O2",
         "-Wall",
@@ -78,12 +104,49 @@ if ($Test -or (-not $Clean)) {
         "-I", (Join-Path $RepoRoot "src"),
         "-I", $Md4cDir,
         "-I", (Join-Path $RepoRoot "tests")
-    ) + $CoreCpp + $TestCpp + @($Md4cObj, "-o", $TestExe)
+    )
 
-    & g++ @GppArgs
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "C++20 test build failed"
-        exit $LASTEXITCODE
+    $AllCpp = $CoreCpp + $TestCpp
+    $ObjFiles = @($Md4cObj)
+    $AnyCompiled = $NeedMd4c
+
+    foreach ($Cpp in $AllCpp) {
+        $Rel = $Cpp.Substring($RepoRoot.Length + 1)
+        $SafeName = ($Rel -replace '[\\/:\s]', '_')
+        $ObjPath = Join-Path $ObjDir "$SafeName.o"
+        $DepPath = Join-Path $ObjDir "$SafeName.d"
+        $ObjFiles += $ObjPath
+
+        if (Test-ObjStale -SrcPath $Cpp -ObjPath $ObjPath -DepPath $DepPath) {
+            $CompileArgs = $CommonCompileFlags + @("-MMD", "-MF", $DepPath, "-c", $Cpp, "-o", $ObjPath)
+            & g++ @CompileArgs
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "Failed to compile $Rel"
+                exit $LASTEXITCODE
+            }
+            $AnyCompiled = $true
+        }
+    }
+
+    $TestExe = Join-Path $BuildDir "pin_notes_tests.exe"
+    $NeedLink = $AnyCompiled -or (-not (Test-Path $TestExe))
+    if (-not $NeedLink) {
+        $ExeTime = (Get-Item $TestExe).LastWriteTimeUtc
+        foreach ($Obj in $ObjFiles) {
+            if ((Get-Item $Obj).LastWriteTimeUtc -gt $ExeTime) {
+                $NeedLink = $true
+                break
+            }
+        }
+    }
+
+    if ($NeedLink) {
+        $LinkArgs = @("-std=c++20", "-O2") + $ObjFiles + @("-o", $TestExe)
+        & g++ @LinkArgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "C++20 test link failed"
+            exit $LASTEXITCODE
+        }
     }
 
     if ($Test) {

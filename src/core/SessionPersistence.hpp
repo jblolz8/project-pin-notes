@@ -49,8 +49,18 @@ struct SessionLoadResult {
     std::vector<std::string> warnings;
 };
 
+enum class SessionSaveError {
+    None,
+    MissingCallback,
+    InvalidArgument,
+    InvalidUtf8,
+    UnsupportedVersion,
+    IoFailed,
+};
+
 struct SessionSaveResult {
     bool ok = false;
+    SessionSaveError code = SessionSaveError::None;
     std::string error;
 };
 
@@ -65,10 +75,10 @@ std::string serialize_manifest(const SessionSnapshot& snapshot);
 ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes);
 
 // Atomically writes a single Temporary Note to "temp/<id>.md", preserving BOM and line endings verbatim.
-bool save_temp_note(const SessionIO& io, const NoteRecord& note);
+SessionSaveResult save_temp_note(const SessionIO& io, const NoteRecord& note);
 
 // Removes "temp/<id>.md" for a valid non-zero NoteId.
-bool delete_temp_note_file(const SessionIO& io, NoteId id);
+SessionSaveResult delete_temp_note_file(const SessionIO& io, NoteId id);
 
 // Crash-safe full save: validates upfront, writes all "temp/<id>.md" before writing "session.ini".
 // Never writes "session.ini" if any temp note write fails.

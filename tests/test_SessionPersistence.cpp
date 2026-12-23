@@ -235,7 +235,10 @@ TEST(SessionPersistence, TempNotePathsAndAtomicHelpers) {
     bom_crlf.title = "Illegal:Name*?.md";
     bom_crlf.body = "# Header\r\nLine 2\r\n";
     bom_crlf.has_utf8_bom = true;
-    CHECK(save_temp_note(io, bom_crlf));
+    const SessionSaveResult r_bom = save_temp_note(io, bom_crlf);
+    CHECK(r_bom.ok);
+    CHECK_EQ(r_bom.code, SessionSaveError::None);
+    CHECK(r_bom.error.empty());
     CHECK_EQ(fs.files["temp/4.md"], std::string("\xEF\xBB\xBF# Header\r\nLine 2\r\n"));
 
     NoteRecord lf_note;
@@ -243,33 +246,61 @@ TEST(SessionPersistence, TempNotePathsAndAtomicHelpers) {
     lf_note.kind = NoteKind::Temporary;
     lf_note.body = "a\nb\n";
     lf_note.has_utf8_bom = false;
-    CHECK(save_temp_note(io, lf_note));
+    const SessionSaveResult r_lf = save_temp_note(io, lf_note);
+    CHECK(r_lf.ok);
+    CHECK_EQ(r_lf.code, SessionSaveError::None);
     CHECK_EQ(fs.files["temp/5.md"], std::string("a\nb\n"));
 
-    // Validation rejections must not write anything.
+    // Validation rejections must not write anything and must report exact SessionSaveError codes.
     const std::size_t writes_before = fs.write_log.size();
     SessionIO empty_io;
-    CHECK(!save_temp_note(empty_io, bom_crlf));
+    const SessionSaveResult r_missing_cb = save_temp_note(empty_io, bom_crlf);
+    CHECK(!r_missing_cb.ok);
+    CHECK_EQ(r_missing_cb.code, SessionSaveError::MissingCallback);
+    CHECK(!r_missing_cb.error.empty());
 
     NoteRecord opened_note = bom_crlf;
     opened_note.kind = NoteKind::Opened;
-    CHECK(!save_temp_note(io, opened_note));
+    const SessionSaveResult r_opened = save_temp_note(io, opened_note);
+    CHECK(!r_opened.ok);
+    CHECK_EQ(r_opened.code, SessionSaveError::InvalidArgument);
+    CHECK(!r_opened.error.empty());
 
     NoteRecord zero_id = bom_crlf;
     zero_id.id = kInvalidNoteId;
-    CHECK(!save_temp_note(io, zero_id));
+    const SessionSaveResult r_zero = save_temp_note(io, zero_id);
+    CHECK(!r_zero.ok);
+    CHECK_EQ(r_zero.code, SessionSaveError::InvalidArgument);
+    CHECK(!r_zero.error.empty());
 
     NoteRecord bad_utf8 = bom_crlf;
     bad_utf8.body = "bad\x80";
-    CHECK(!save_temp_note(io, bad_utf8));
+    const SessionSaveResult r_bad_utf8 = save_temp_note(io, bad_utf8);
+    CHECK(!r_bad_utf8.ok);
+    CHECK_EQ(r_bad_utf8.code, SessionSaveError::InvalidUtf8);
+    CHECK(!r_bad_utf8.error.empty());
     CHECK_EQ(fs.write_log.size(), writes_before);
 
     // Delete helper validation and execution.
-    CHECK(!delete_temp_note_file(empty_io, 4));
-    CHECK(!delete_temp_note_file(io, kInvalidNoteId));
-    CHECK(delete_temp_note_file(io, 4));
+    const SessionSaveResult d_missing_cb = delete_temp_note_file(empty_io, 4);
+    CHECK(!d_missing_cb.ok);
+    CHECK_EQ(d_missing_cb.code, SessionSaveError::MissingCallback);
+    CHECK(!d_missing_cb.error.empty());
+
+    const SessionSaveResult d_invalid_id = delete_temp_note_file(io, kInvalidNoteId);
+    CHECK(!d_invalid_id.ok);
+    CHECK_EQ(d_invalid_id.code, SessionSaveError::InvalidArgument);
+    CHECK(!d_invalid_id.error.empty());
+
+    const SessionSaveResult d_ok = delete_temp_note_file(io, 4);
+    CHECK(d_ok.ok);
+    CHECK_EQ(d_ok.code, SessionSaveError::None);
     CHECK(fs.files.find("temp/4.md") == fs.files.end());
-    CHECK(!delete_temp_note_file(io, 4));
+
+    const SessionSaveResult d_missing_file = delete_temp_note_file(io, 4);
+    CHECK(!d_missing_file.ok);
+    CHECK_EQ(d_missing_file.code, SessionSaveError::IoFailed);
+    CHECK(!d_missing_file.error.empty());
 }
 
 TEST(SessionPersistence, SaveSessionWritesTempBeforeManifestAndFaultInjectionAtomicity) {

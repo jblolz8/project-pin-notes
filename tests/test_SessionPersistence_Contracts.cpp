@@ -399,7 +399,7 @@ TEST(SessionPersistence, FaultOnTempAndManifestThenDelete_RecoversWithoutRecycli
 
     // Step 4: simulate crash mid-delete of temp/5.md while session.ini is still manifest_v1.
     fs.fail_write_path.clear();
-    CHECK(delete_temp_note_file(io, 5));
+    CHECK(delete_temp_note_file(io, 5).ok);
 
     // Step 5: reload recovers valid entries without recycling id 5.
     const SessionLoadResult recovered = load_session(io);
@@ -465,7 +465,7 @@ TEST(SessionPersistence, EditBomAndEol_PromoteTempToOpened_DeleteAndReAddLifecyc
 
     // Step 2: update note 1 in-place without calling save_session.
     const NoteRecord updated_1 = make_temp_note(1, "First.md", "a\nb\n", false, LineEnding::Lf);
-    CHECK(save_temp_note(io, updated_1));
+    CHECK(save_temp_note(io, updated_1).ok);
 
     const SessionLoadResult s2 = load_session(io);
     CHECK_EQ(s2.status, SessionLoadStatus::Ok);
@@ -495,7 +495,7 @@ TEST(SessionPersistence, EditBomAndEol_PromoteTempToOpened_DeleteAndReAddLifecyc
 
     const SessionSaveResult save_promoted = save_session(io, promoted);
     CHECK(save_promoted.ok);
-    CHECK(delete_temp_note_file(io, 2));
+    CHECK(delete_temp_note_file(io, 2).ok);
 
     const SessionLoadResult s3 = load_session(io);
     CHECK_EQ(s3.status, SessionLoadStatus::Ok);
@@ -524,7 +524,7 @@ TEST(SessionPersistence, EditBomAndEol_PromoteTempToOpened_DeleteAndReAddLifecyc
 
     const SessionSaveResult save_s4 = save_session(io, s4_in);
     CHECK(save_s4.ok);
-    CHECK(delete_temp_note_file(io, 1));
+    CHECK(delete_temp_note_file(io, 1).ok);
 
     const SessionLoadResult s4 = load_session(io);
     CHECK_EQ(s4.status, SessionLoadStatus::Ok);

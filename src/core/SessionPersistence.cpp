@@ -883,32 +883,57 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
     return result;
 }
 
-bool save_temp_note(const SessionIO& io, const NoteRecord& note) {
+SessionSaveResult save_temp_note(const SessionIO& io, const NoteRecord& note) {
     if (!io.write_atomic) {
-        return false;
+        return SessionSaveResult{false, SessionSaveError::MissingCallback,
+                                 "SessionIO::write_atomic callback is missing"};
     }
-    if (note.kind != NoteKind::Temporary || note.id == kInvalidNoteId) {
-        return false;
+    if (note.kind != NoteKind::Temporary) {
+        return SessionSaveResult{false, SessionSaveError::InvalidArgument,
+                                 "save_temp_note requires NoteKind::Temporary"};
+    }
+    if (note.id == kInvalidNoteId) {
+        return SessionSaveResult{false, SessionSaveError::InvalidArgument,
+                                 "Temporary note has invalid NoteId 0"};
     }
     if (!is_valid_utf8(note.body)) {
-        return false;
+        return SessionSaveResult{false, SessionSaveError::InvalidUtf8,
+                                 "Invalid UTF-8 body in temporary note " +
+                                     std::to_string(note.id)};
     }
-    return write_temp_note_unchecked(io, note);
+    if (!write_temp_note_unchecked(io, note)) {
+        return SessionSaveResult{false, SessionSaveError::IoFailed,
+                                 "Failed to write temporary note file " +
+                                     temp_note_rel_path(note.id)};
+    }
+    return SessionSaveResult{true, SessionSaveError::None, {}};
 }
 
-bool delete_temp_note_file(const SessionIO& io, NoteId id) {
-    if (!io.remove || id == kInvalidNoteId) {
-        return false;
+SessionSaveResult delete_temp_note_file(const SessionIO& io, NoteId id) {
+    if (!io.remove) {
+        return SessionSaveResult{false, SessionSaveError::MissingCallback,
+                                 "SessionIO::remove callback is missing"};
     }
-    return io.remove(temp_note_rel_path(id));
+    if (id == kInvalidNoteId) {
+        return SessionSaveResult{false, SessionSaveError::InvalidArgument,
+                                 "Cannot delete temporary note file for invalid NoteId 0"};
+    }
+    const std::string rel_path = temp_note_rel_path(id);
+    if (!io.remove(rel_path)) {
+        return SessionSaveResult{false, SessionSaveError::IoFailed,
+                                 "Failed to remove temporary note file " + rel_path};
+    }
+    return SessionSaveResult{true, SessionSaveError::None, {}};
 }
 
 SessionSaveResult save_session(const SessionIO& io, const SessionSnapshot& snapshot) {
     if (!io.write_atomic) {
-        return SessionSaveResult{false, "SessionIO::write_atomic callback is missing"};
+        return SessionSaveResult{false, SessionSaveError::MissingCallback,
+                                 "SessionIO::write_atomic callback is missing"};
     }
     if (snapshot.format_version != kSessionFormatVersion) {
-        return SessionSaveResult{false, "Unsupported session format_version"};
+        return SessionSaveResult{false, SessionSaveError::UnsupportedVersion,
+                                 "Unsupported session format_version"};
     }
 
     std::unordered_set<NoteId> seen_ids;
@@ -916,21 +941,24 @@ SessionSaveResult save_session(const SessionIO& io, const SessionSnapshot& snaps
 
     for (const auto& note : snapshot.temp_notes) {
         if (note.kind != NoteKind::Temporary) {
-            return SessionSaveResult{false, "Non-temporary note found in snapshot.temp_notes"};
+            return SessionSaveResult{false, SessionSaveError::InvalidArgument,
+                                     "Non-temporary note found in snapshot.temp_notes"};
         }
         if (note.id == kInvalidNoteId) {
-            return SessionSaveResult{false, "Temporary note has invalid NoteId 0"};
+            return SessionSaveResult{false, SessionSaveError::InvalidArgument,
+                                     "Temporary note has invalid NoteId 0"};
         }
         if (!seen_ids.insert(note.id).second) {
-            return SessionSaveResult{false, "Duplicate temporary NoteId " + std::to_string(note.id)};
+            return SessionSaveResult{false, SessionSaveError::InvalidArgument,
+                                     "Duplicate temporary NoteId " + std::to_string(note.id)};
         }
         if (!is_valid_utf8(note.title)) {
-            return SessionSaveResult{false,
+            return SessionSaveResult{false, SessionSaveError::InvalidUtf8,
                                      "Invalid UTF-8 title in temporary note " +
                                          std::to_string(note.id)};
         }
         if (!is_valid_utf8(note.body)) {
-            return SessionSaveResult{false,
+            return SessionSaveResult{false, SessionSaveError::InvalidUtf8,
                                      "Invalid UTF-8 body in temporary note " +
                                          std::to_string(note.id)};
         }
@@ -938,13 +966,15 @@ SessionSaveResult save_session(const SessionIO& io, const SessionSnapshot& snaps
 
     for (const auto& entry : snapshot.opened_notes) {
         if (entry.id == kInvalidNoteId) {
-            return SessionSaveResult{false, "Opened note has invalid NoteId 0"};
+            return SessionSaveResult{false, SessionSaveError::InvalidArgument,
+                                     "Opened note has invalid NoteId 0"};
         }
         if (!seen_ids.insert(entry.id).second) {
-            return SessionSaveResult{false, "Duplicate NoteId " + std::to_string(entry.id)};
+            return SessionSaveResult{false, SessionSaveError::InvalidArgument,
+                                     "Duplicate NoteId " + std::to_string(entry.id)};
         }
         if (!is_valid_utf8(entry.display_path)) {
-            return SessionSaveResult{false,
+            return SessionSaveResult{false, SessionSaveError::InvalidUtf8,
                                      "Invalid UTF-8 path in opened note " +
                                          std::to_string(entry.id)};
         }
@@ -953,7 +983,7 @@ SessionSaveResult save_session(const SessionIO& io, const SessionSnapshot& snaps
     // Write every temp note atomically BEFORE writing session.ini.
     for (const auto& note : snapshot.temp_notes) {
         if (!write_temp_note_unchecked(io, note)) {
-            return SessionSaveResult{false,
+            return SessionSaveResult{false, SessionSaveError::IoFailed,
                                      "Failed to write temporary note file " +
                                          temp_note_rel_path(note.id)};
         }
@@ -961,10 +991,11 @@ SessionSaveResult save_session(const SessionIO& io, const SessionSnapshot& snaps
 
     const std::string manifest = serialize_manifest(snapshot);
     if (!io.write_atomic(kSessionManifestRelPath, manifest)) {
-        return SessionSaveResult{false, "Failed to write session manifest"};
+        return SessionSaveResult{false, SessionSaveError::IoFailed,
+                                 "Failed to write session manifest"};
     }
 
-    return SessionSaveResult{true, {}};
+    return SessionSaveResult{true, SessionSaveError::None, {}};
 }
 
 SessionLoadResult load_session(const SessionIO& io) {
