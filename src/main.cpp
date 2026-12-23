@@ -784,6 +784,9 @@ private:
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
+    ScopedStaCom com_guard{};
+    (void)com_guard.init();
+
     SingleInstance single_instance{};
     if (!single_instance.acquire()) {
         single_instance.notify_existing_instance(kWindowClassName);

@@ -271,4 +271,55 @@ using UniqueCoTaskMem = UniqueWin32Resource<T*, CoTaskMemTraits<T>>;
 template <typename T>
 using UniqueGdiObject = UniqueWin32Resource<T, GdiObjectTraits<T>>;
 
+// Move-only RAII guard ensuring STA COM initialization (COINIT_APARTMENTTHREADED |
+// COINIT_DISABLE_OLE1DDE) on the owning thread. Returns false if the thread is already
+// initialized in an incompatible apartment model (e.g. RPC_E_CHANGED_MODE / MTA).
+// Must be destroyed or reset on the same thread that called init().
+class ScopedStaCom {
+public:
+    ScopedStaCom() noexcept = default;
+    ~ScopedStaCom() noexcept { reset(); }
+
+    ScopedStaCom(const ScopedStaCom&) = delete;
+    ScopedStaCom& operator=(const ScopedStaCom&) = delete;
+
+    ScopedStaCom(ScopedStaCom&& other) noexcept : acquired_(other.acquired_) {
+        other.acquired_ = false;
+    }
+
+    ScopedStaCom& operator=(ScopedStaCom&& other) noexcept {
+        if (this != &other) {
+            reset();
+            acquired_ = other.acquired_;
+            other.acquired_ = false;
+        }
+        return *this;
+    }
+
+    bool init() noexcept {
+        if (acquired_) {
+            return true;
+        }
+        const HRESULT hr =
+            ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (hr == S_OK || hr == S_FALSE) {
+            acquired_ = true;
+            return true;
+        }
+        return false;
+    }
+
+    void reset() noexcept {
+        if (acquired_) {
+            ::CoUninitialize();
+            acquired_ = false;
+        }
+    }
+
+    explicit operator bool() const noexcept { return acquired_; }
+
+private:
+    bool acquired_ = false;
+};
+
 }  // namespace pin_notes::platform

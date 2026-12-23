@@ -1,6 +1,6 @@
 # Pending Decisions (Human-Agency Parking Lot)
 
-**Next ID:** DEC-017
+**Next ID:** DEC-020
 
 Open creative, visual, UX, and product-direction decisions reserved for human direction. Autonomous workflows (**Foundry**, Councils) must **never** guess or hardcode assumptions in these areas until resolved here.
 
@@ -30,3 +30,18 @@ Open creative, visual, UX, and product-direction decisions reserved for human di
   - **Area / Seam:** `src/ui/MarkdownRenderer.cpp` (PlainText invalid-UTF-8 fallback)
   - **What's Ready:** `PlainText` renders a visible `U+FFFD` placeholder on malformed UTF-8 (consistent with `CodeBlock`/inline spans) instead of silently blanking.
   - **Human Action Needed:** Confirm whether malformed non-UTF-8 `.txt` files should keep the single `U+FFFD` placeholder, perform lossy per-byte `U+FFFD` decoding, or show an encoding warning banner.
+
+- **`DEC-017` `[DIRECTION]` — `RICHEDIT50W` `U+2028`/`U+2029` Canonicalization on Edited Notes**
+  - **Area / Seam:** `src/ui/NoteEditorHost.cpp`, `docs/BUGS.md`
+  - **What's Ready:** Untouched notes containing `U+2028`/`U+2029` never false-dirty on spurious `EN_CHANGE` (`loaded_cr_text_` syncs to RichEdit's canonicalized buffer); only subsequent user edits emit RichEdit's translated `\v` and `\r` (restored to target EOL).
+  - **Human Action Needed:** Confirm whether documenting `U+2028`/`U+2029` canonicalization on user edit as an accepted upstream `RICHEDIT50W` limitation (like `BUG-001` for `md4c`) is acceptable for v1.
+
+- **`DEC-018` `[FEEL/UX]` — Lone UTF-16 Surrogates in `RICHEDIT50W` at Save Time**
+  - **Area / Seam:** `src/ui/NoteEditorHost.hpp`, `src/ui/NoteEditorHost.cpp`, Stage 3.4 `MainWindow`/`PopOutWindow`
+  - **What's Ready:** `try_read_cr_text_utf8()` returns `std::nullopt` on lone UTF-16 surrogates without crashing or emitting corrupt UTF-8, and automatically resumes valid emission once the pair completes.
+  - **Human Action Needed:** Confirm Stage 3.4 UX if a lone UTF-16 surrogate remains at save time (non-modal warning, block save, or lossy `U+FFFD` substitution).
+
+- **`DEC-019` `[FEEL/UX]` — Edit Mode Internal Text Margins & View↔Edit Visual Alignment**
+  - **Area / Seam:** `src/ui/NoteEditorHost.cpp`, Stage 3.4 `MainWindow`/`PopOutWindow`
+  - **What's Ready:** Plain-text `RICHEDIT50W` applies `Theme::palette.surface`, `text_primary`, word wrap, and `>= 16px` `IBM Plex` font matching `MarkdownRenderer`.
+  - **Human Action Needed:** Visually inspect internal padding (`EM_SETRECT`), scrollbar feel, and View↔Edit line-height alignment during live desktop playtest.
