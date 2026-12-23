@@ -19,8 +19,8 @@ Staged vertical milestones for building Pin Notes. **`[Foundry Core]`** items ta
 - [x] `[Foundry Core]` **Slice 1.5 — `FileSyncPolicy`:** Pure state machine for Clean auto-reload, Dirty external-conflict preservation, **Missing Note** handling, and self-write suppression
 
 ## Stage 2 — Borderless Desktop Shell, Layering & Tray (Win32)
-- [ ] `[Human Gate]` **Pre-Stage 2 Plan:** Run **Plan Council** on Win32 message loop, threading (`ReadDirectoryChangesW` → UI thread), and headless `WindowLayerController` / `LayoutModel` seams
-- [ ] `[Foundry Core]` Pure headless `WindowLayerController` state transitions (mocked `IWindowPlatform`) & `LayoutModel` (3-panel geometry, borderless edge hit-testing, checkbox hit-boxes, `.md`-only **Chapters Panel** collapse bounds)
+- [x] `[Human Gate]` **Pre-Stage 2 Plan:** Run **Plan Council** on Win32 message loop, threading (`ReadDirectoryChangesW` → UI thread), and headless `WindowLayerController` / `LayoutModel` seams
+- [ ] `[Foundry Core]` Pure headless `WindowLayerController` state transitions (`WindowLayerOps` callbacks) & `LayoutModel` (borderless chrome hit-testing, 3-panel/2-panel geometry, `.md`-only **Chapters Panel** collapse bounds)
 - [ ] `[OS/UI Verification]` **Win+D & Desktop-Pinned Spike:** Verify **Desktop-Pinned** window ownership, taskbar/`Alt+Tab` hiding, and `Win+D` survival (see [overview.md §3.2](architecture/overview.md#32-desktop-pinned-layering-wind-survival)) on target Windows 10/11 build
 - [ ] `[OS/UI Verification]` Single-instance guard (`PinNotes.exe` relaunch pushes existing **Main Window** forward), borderless window chrome (`WM_NCCALCSIZE`, `WM_NCHITTEST`, Aero Snap, per-monitor DPI awareness), and per-window **Layer Mode** switching
 - [ ] `[OS/UI Verification]` System Tray icon (`Shell_NotifyIconW`), **Tray-Resident State** lifecycle, Tray context menu (`Open`, `Run on Startup`, `Quit` with Dirty Opened Note Save/Discard/Cancel prompt), and **Run on Startup** registry toggle (see [PRODUCT_SPEC.md §3.3](PRODUCT_SPEC.md#33-run-on-startup--last-session-restore))

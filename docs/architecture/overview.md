@@ -29,8 +29,8 @@ project-pin-notes/
 │   │   ├── MarkdownParser.*       # md4c wrapper -> render blocks, Chapters list, checkbox byte offsets
 │   │   ├── SearchEngine.*         # Multi-token case-insensitive AND search + title/body ranking
 │   │   ├── FileSyncPolicy.*       # Clean/Dirty/Missing external change & checkbox auto-write policy
-│   │   ├── WindowLayerController.* # Pure Layer Mode transition logic over abstract IWindowPlatform
-│   │   └── LayoutModel.*          # Pure 3-panel geometry, resize hit-test, and checkbox hit-box math
+│   │   ├── WindowLayerController.* # Pure Layer Mode transition logic over flat WindowLayerOps callbacks
+│   │   └── LayoutModel.*          # Pure borderless chrome hit-testing (px) & 3-panel/2-panel geometry (DIPs)
 │   ├── platform/                  # Thin Win32 OS integration (UTF-8 <-> UTF-16 boundary)
 │   │   ├── SingleInstance.*       # Named mutex + IPC wakeup pushing existing Main Window forward
 │   │   ├── WindowLayerManager.*   # Desktop-Pinned (SHELLDLL_DefView owner + HWND_BOTTOM), Normal, Always on Top
@@ -42,7 +42,7 @@ project-pin-notes/
 │       ├── Theme.*                # Data-driven Theme color tokens & Win98 bevel metrics (100% opaque)
 │       ├── FontLoader.*           # Private runtime font loader for bundled IBM Plex static .ttf files
 │       ├── BorderlessChrome.*     # WM_NCCALCSIZE, WM_NCHITTEST drag/resize, DPI scaling
-│       ├── MarkdownRenderer.*     # Direct2D/DirectWrite View Mode renderer (.md & plain .txt)
+│       ├── MarkdownRenderer.*     # Direct2D/DirectWrite View Mode renderer (.md & plain .txt) + checkbox/chapter hit-boxes
 │       ├── NoteEditorHost.*       # RICHEDIT50W child control for Edit Mode (\r <-> CRLF/LF per ADR-0004)
 │       ├── MainWindow.*           # 3-panel window (Left + Middle + .md-only collapsible Chapters Panel)
 │       └── PopOutWindow.*         # Standalone note window (Middle + .md-only collapsible Chapters Panel)

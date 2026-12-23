@@ -60,7 +60,7 @@ The **Main Window** and every **Pop-Out Note Window** each maintain their own in
 | **Always on Top** | Stays above standard application windows; visible on taskbar and `Alt+Tab` | Minimizes normally unless OS restores topmost behavior | Floats over active work as a reminder |
 
 ### 3.2 System Tray & Process Lifecycle
-- **Single-Instance Application:** Only one `PinNotes.exe` process runs per user session. Launching `PinNotes.exe` while already running brings the existing **Main Window** forward (restoring it from **Tray-Resident State** if hidden) instead of spawning a second instance.
+- **Single-Instance Application:** Only one `PinNotes.exe` process runs per user session. Launching `PinNotes.exe` while already running restores the **Main Window** if hidden in **Tray-Resident State** and brings it forward if **Normal** or **Always on Top**, without demoting a visible **Desktop-Pinned** **Main Window** out of **Desktop-Pinned** mode.
 - **Close to Tray:** Clicking Close on the **Main Window** hides it into **Tray-Resident State** in the Windows System Tray rather than terminating the process. All open **Pop-Out Note Windows** (regardless of whether their **Layer Mode** is **Desktop-Pinned**, **Normal**, or **Always on Top**) remain open independently.
 - **Tray Menu Actions:** Reopen/focus **Main Window**, toggle **Run on Startup**, and **Quit**.
 - **Quit Safety Rule:** On **Quit**, if one or more **Opened Notes** are **Dirty Notes**, Pin Notes prompts **Save / Discard / Cancel** before terminating so unsaved file edits are never silently lost. **Temporary Notes** flush automatically and never trigger a save prompt.
