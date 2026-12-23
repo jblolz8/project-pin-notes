@@ -62,10 +62,25 @@ TEST(TextUtils, BlankDetection) {
 
 TEST(TextUtils, DetectNoteFormat) {
     CHECK_EQ(detect_note_format(NoteKind::Temporary, "anything.txt"), NoteFormat::Markdown);
+    CHECK_EQ(detect_note_format(NoteKind::Temporary, ".txt"), NoteFormat::Markdown);
     CHECK_EQ(detect_note_format(NoteKind::Opened, "todo.md"), NoteFormat::Markdown);
     CHECK_EQ(detect_note_format(NoteKind::Opened, "notes.txt"), NoteFormat::PlainText);
     CHECK_EQ(detect_note_format(NoteKind::Opened, "C:\\Docs\\NOTES.TXT"), NoteFormat::PlainText);
     CHECK_EQ(detect_note_format(NoteKind::Opened, "README"), NoteFormat::Markdown);
+    // Adversarial suffix boundaries
+    CHECK_EQ(detect_note_format(NoteKind::Opened, ""), NoteFormat::Markdown);
+    CHECK_EQ(detect_note_format(NoteKind::Opened, "txt"), NoteFormat::Markdown);
+    CHECK_EQ(detect_note_format(NoteKind::Opened, ".txt"), NoteFormat::PlainText);
+    CHECK_EQ(detect_note_format(NoteKind::Opened, "a.TxT"), NoteFormat::PlainText);
+    CHECK_EQ(detect_note_format(NoteKind::Opened, "notes.md.txt"), NoteFormat::PlainText);
+    CHECK_EQ(detect_note_format(NoteKind::Opened, "notes.txt.md"), NoteFormat::Markdown);
+    CHECK_EQ(detect_note_format(NoteKind::Opened, "notes.txt "), NoteFormat::Markdown);
+    CHECK_EQ(detect_note_format(NoteKind::Opened, "notes.txt/"), NoteFormat::Markdown);
+    CHECK_EQ(detect_note_format(NoteKind::Opened, std::string_view("a.txt\0", 6)),
+             NoteFormat::Markdown);
+    CHECK_EQ(detect_note_format(NoteKind::Opened, "caf\xC3\xA9.TXT"), NoteFormat::PlainText);
+    // U+2024 one dot leader (non-ASCII lookalike for '.')
+    CHECK_EQ(detect_note_format(NoteKind::Opened, "note\xE2\x80\xA4" "txt"), NoteFormat::Markdown);
 }
 
 TEST(TextUtils, CanonicalWindowsPathAndFilename) {

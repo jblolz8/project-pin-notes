@@ -328,3 +328,29 @@ TEST(FileSyncPolicy, DirtyAndMissingHashMismatchInvalidatesTokenBeforeRevert) {
         tracker, missing_key, missing_ext.next_flags, ExternalFileEvent::Modified, h1, 1300);
     check_decision(_ctx, missing_revert, SyncAction::AutoReload, SyncFlags{false, false, false});
 }
+
+TEST(FileSyncPolicy, BomInclusiveDiskSelfWriteHash_SuppressesBomBytesAndReloadsBomlessBytes) {
+    SelfWriteTracker tracker;
+    const std::string_view key = "C:\\Notes\\Utf8Bom.md";
+    const std::string_view bom_free_body = "- [x] task with BOM\r\n";
+    const std::string raw_disk_bytes = join_utf8_bom(bom_free_body, true);
+
+    const std::uint64_t bom_inclusive_hash = fnv1a_64(raw_disk_bytes);
+    const std::uint64_t bom_free_hash = fnv1a_64(bom_free_body);
+    CHECK(bom_inclusive_hash != bom_free_hash);
+
+    const SyncFlags clean{false, false, false};
+    tracker.record_self_write(key, bom_inclusive_hash, 1000);
+
+    // Raw BOM-prefixed disk read matching Pin Notes' own write must be suppressed.
+    const SyncDecision self_burst = evaluate_watcher_event(
+        tracker, key, clean, ExternalFileEvent::Modified, bom_inclusive_hash, 1100);
+    check_decision(_ctx, self_burst, SyncAction::Ignore, clean);
+    CHECK_EQ(tracker.size(), std::size_t{1});
+
+    // External write with identical body but stripped BOM must mismatch and auto-reload.
+    const SyncDecision bom_stripped = evaluate_watcher_event(
+        tracker, key, clean, ExternalFileEvent::Modified, bom_free_hash, 1200);
+    check_decision(_ctx, bom_stripped, SyncAction::AutoReload, clean);
+    CHECK(tracker.empty());
+}

@@ -1,5 +1,7 @@
-param(
+﻿param(
     [switch]$Test,
+    [switch]$TestPlatform,
+    [switch]$BuildApp,
     [string]$Filter = "",
     [switch]$Clean
 )
@@ -15,8 +17,8 @@ if ($Clean -and (Test-Path $BuildDir)) {
 
 New-Item -ItemType Directory -Force -Path $ObjDir | Out-Null
 
-# 1. Header-hygiene check: zero Win32 / Direct2D / DirectWrite includes in src/core/ and tests/
-$ForbiddenPattern = '#\s*include\s*[<"](windows|d2d1|dwrite)'
+# 1. Header-hygiene check: zero Win32 / Direct2D / DirectWrite / std::filesystem includes in src/core/ and tests/
+$ForbiddenPattern = '#\s*include\s*[<"](windows|d2d1|dwrite|d3d11|filesystem|richedit|commctrl|shellapi|shlobj)'
 $CheckedRoots = @(
     (Join-Path $RepoRoot "src\core"),
     (Join-Path $RepoRoot "tests")
@@ -61,6 +63,65 @@ function Test-ObjStale {
     return $false
 }
 
+function Build-ObjectBatch {
+    param(
+        [string[]]$CppFiles,
+        [string[]]$CompileFlags
+    )
+    $ResultObjs = @()
+    $CompiledAny = $false
+    foreach ($Cpp in $CppFiles) {
+        $Rel = $Cpp.Substring($RepoRoot.Length + 1)
+        $SafeName = ($Rel -replace '[\\/:\s]', '_')
+        $ObjPath = Join-Path $ObjDir "$SafeName.o"
+        $DepPath = Join-Path $ObjDir "$SafeName.d"
+        $ResultObjs += $ObjPath
+
+        if (Test-ObjStale -SrcPath $Cpp -ObjPath $ObjPath -DepPath $DepPath) {
+            $Args = $CompileFlags + @("-MMD", "-MF", $DepPath, "-c", $Cpp, "-o", $ObjPath)
+            & g++ @Args
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "Failed to compile $Rel"
+                exit $LASTEXITCODE
+            }
+            $CompiledAny = $true
+        }
+    }
+    return @{ Objects = $ResultObjs; CompiledAny = $CompiledAny }
+}
+
+function Invoke-LinkIfNeeded {
+    param(
+        [string[]]$ObjFiles,
+        [string]$OutExe,
+        [string[]]$ExtraLinkFlags,
+        [bool]$ForceLink
+    )
+    $NeedLink = $ForceLink -or (-not (Test-Path $OutExe))
+    if (-not $NeedLink) {
+        $ExeTime = (Get-Item $OutExe).LastWriteTimeUtc
+        foreach ($Obj in $ObjFiles) {
+            if ((Get-Item $Obj).LastWriteTimeUtc -gt $ExeTime) {
+                $NeedLink = $true
+                break
+            }
+        }
+    }
+    if ($NeedLink) {
+        $LinkArgs = @("-std=c++20", "-O2") + $ObjFiles + $ExtraLinkFlags + @("-o", $OutExe)
+        & g++ @LinkArgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to link $OutExe"
+            exit $LASTEXITCODE
+        }
+    }
+}
+
+$RunHeadlessTests = $Test -or ((-not $TestPlatform) -and (-not $BuildApp) -and (-not $Clean))
+if (-not ($RunHeadlessTests -or $TestPlatform -or $BuildApp)) {
+    exit 0
+}
+
 # 2. Compile vendored md4c.c once into cached build/obj/md4c.o (C11, no -Werror)
 $Md4cDir = Join-Path $RepoRoot "third_party\md4c"
 $Md4cC = Join-Path $Md4cDir "md4c.c"
@@ -83,71 +144,29 @@ if ($NeedMd4c) {
     }
 }
 
-# 3. Build & run headless C++20 core tests with per-file .o + .d header dependency caching
-if ($Test -or (-not $Clean)) {
-    $CoreCpp = @(Get-ChildItem -Path (Join-Path $RepoRoot "src\core") -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
-    $TestCpp = @(Get-ChildItem -Path (Join-Path $RepoRoot "tests") -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
+# 3. Shared headless core objects (strict -Werror -Wshadow, NO -I tests)
+$CoreFlags = @(
+    "-std=c++20", "-O2",
+    "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Wshadow",
+    "-I", (Join-Path $RepoRoot "src"),
+    "-I", $Md4cDir
+)
+$CoreCpp = @(Get-ChildItem -Path (Join-Path $RepoRoot "src\core") -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
+$CoreBatch = Build-ObjectBatch -CppFiles $CoreCpp -CompileFlags $CoreFlags
+$SharedCoreObjs = @($Md4cObj) + $CoreBatch.Objects
+$SharedCoreChanged = $NeedMd4c -or $CoreBatch.CompiledAny
 
+# 4. Headless unit test target (-Test)
+if ($RunHeadlessTests) {
+    $TestFlags = $CoreFlags + @("-I", (Join-Path $RepoRoot "tests"))
+    $TestCpp = @(Get-ChildItem -Path (Join-Path $RepoRoot "tests") -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
     if ($TestCpp.Count -eq 0) {
         Write-Error "No test .cpp files found under tests/"
         exit 1
     }
-
-    $CommonCompileFlags = @(
-        "-std=c++20",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Wpedantic",
-        "-Werror",
-        "-Wshadow",
-        "-I", (Join-Path $RepoRoot "src"),
-        "-I", $Md4cDir,
-        "-I", (Join-Path $RepoRoot "tests")
-    )
-
-    $AllCpp = $CoreCpp + $TestCpp
-    $ObjFiles = @($Md4cObj)
-    $AnyCompiled = $NeedMd4c
-
-    foreach ($Cpp in $AllCpp) {
-        $Rel = $Cpp.Substring($RepoRoot.Length + 1)
-        $SafeName = ($Rel -replace '[\\/:\s]', '_')
-        $ObjPath = Join-Path $ObjDir "$SafeName.o"
-        $DepPath = Join-Path $ObjDir "$SafeName.d"
-        $ObjFiles += $ObjPath
-
-        if (Test-ObjStale -SrcPath $Cpp -ObjPath $ObjPath -DepPath $DepPath) {
-            $CompileArgs = $CommonCompileFlags + @("-MMD", "-MF", $DepPath, "-c", $Cpp, "-o", $ObjPath)
-            & g++ @CompileArgs
-            if ($LASTEXITCODE -ne 0) {
-                Write-Error "Failed to compile $Rel"
-                exit $LASTEXITCODE
-            }
-            $AnyCompiled = $true
-        }
-    }
-
+    $TestBatch = Build-ObjectBatch -CppFiles $TestCpp -CompileFlags $TestFlags
     $TestExe = Join-Path $BuildDir "pin_notes_tests.exe"
-    $NeedLink = $AnyCompiled -or (-not (Test-Path $TestExe))
-    if (-not $NeedLink) {
-        $ExeTime = (Get-Item $TestExe).LastWriteTimeUtc
-        foreach ($Obj in $ObjFiles) {
-            if ((Get-Item $Obj).LastWriteTimeUtc -gt $ExeTime) {
-                $NeedLink = $true
-                break
-            }
-        }
-    }
-
-    if ($NeedLink) {
-        $LinkArgs = @("-std=c++20", "-O2") + $ObjFiles + @("-o", $TestExe)
-        & g++ @LinkArgs
-        if ($LASTEXITCODE -ne 0) {
-            Write-Error "C++20 test link failed"
-            exit $LASTEXITCODE
-        }
-    }
+    Invoke-LinkIfNeeded -ObjFiles ($SharedCoreObjs + $TestBatch.Objects) -OutExe $TestExe -ExtraLinkFlags @() -ForceLink ($SharedCoreChanged -or $TestBatch.CompiledAny)
 
     if ($Test) {
         if ($Filter -ne "") {
@@ -155,6 +174,100 @@ if ($Test -or (-not $Clean)) {
         } else {
             & $TestExe
         }
-        exit $LASTEXITCODE
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
+}
+
+# Shared Win32 platform/UI compile flags (no -Werror on MinGW Win32 headers per overview.md §5)
+$Win32Flags = @(
+    "-std=c++20", "-O2",
+    "-Wall", "-Wextra", "-Wpedantic",
+    "-DUNICODE", "-D_UNICODE",
+    "-I", (Join-Path $RepoRoot "src"),
+    "-I", $Md4cDir
+)
+$Win32Libs = @("-luser32", "-lgdi32", "-lshell32", "-lole32", "-ladvapi32", "-luuid")
+
+# 5. Win32 platform integration test target (-TestPlatform)
+if ($TestPlatform) {
+    $PlatformDir = Join-Path $RepoRoot "src\platform"
+    $UiDir = Join-Path $RepoRoot "src\ui"
+    $PlatformTestDir = Join-Path $RepoRoot "tests_platform"
+
+    $PlatCpp = @()
+    if (Test-Path $PlatformDir) {
+        $PlatCpp += @(Get-ChildItem -Path $PlatformDir -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
+    }
+    if (Test-Path $UiDir) {
+        $PlatCpp += @(Get-ChildItem -Path $UiDir -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
+    }
+    $PlatTestCpp = @()
+    if (Test-Path $PlatformTestDir) {
+        $PlatTestCpp = @(Get-ChildItem -Path $PlatformTestDir -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
+    }
+    if ($PlatTestCpp.Count -eq 0) {
+        Write-Error "No platform test .cpp files found under tests_platform/"
+        exit 1
+    }
+
+    $PlatBatch = Build-ObjectBatch -CppFiles $PlatCpp -CompileFlags $Win32Flags
+    $TestMainCpp = Join-Path $RepoRoot "tests\test_main.cpp"
+    $TestMainBatch = Build-ObjectBatch -CppFiles @($TestMainCpp) -CompileFlags ($CoreFlags + @("-I", (Join-Path $RepoRoot "tests")))
+    $PlatTestBatch = Build-ObjectBatch -CppFiles $PlatTestCpp -CompileFlags ($Win32Flags + @("-I", (Join-Path $RepoRoot "tests")))
+
+    $PlatTestExe = Join-Path $BuildDir "pin_notes_platform_tests.exe"
+    $AllPlatTestObjs = $SharedCoreObjs + $PlatBatch.Objects + $TestMainBatch.Objects + $PlatTestBatch.Objects
+    $PlatTestChanged = $SharedCoreChanged -or $PlatBatch.CompiledAny -or $TestMainBatch.CompiledAny -or $PlatTestBatch.CompiledAny
+    Invoke-LinkIfNeeded -ObjFiles $AllPlatTestObjs -OutExe $PlatTestExe -ExtraLinkFlags $Win32Libs -ForceLink $PlatTestChanged
+
+    if ($Filter -ne "") {
+        & $PlatTestExe --filter $Filter
+    } else {
+        & $PlatTestExe
+    }
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+# 6. Native Windows application target (-BuildApp -> build/PinNotes.exe)
+if ($BuildApp) {
+    $MainCpp = Join-Path $RepoRoot "src\main.cpp"
+    if (-not (Test-Path $MainCpp)) {
+        Write-Error "src/main.cpp does not exist yet (created in Slice 2.2)."
+        exit 1
+    }
+
+    # Compile Windows DPI manifest resource via windres
+    $AppRc = Join-Path $RepoRoot "src\app.rc"
+    $Manifest = Join-Path $RepoRoot "src\pin_notes.manifest"
+    $AppResObj = Join-Path $ObjDir "app.res.o"
+    $NeedRes = -not (Test-Path $AppResObj)
+    if (-not $NeedRes) {
+        $ResTime = (Get-Item $AppResObj).LastWriteTimeUtc
+        if (((Get-Item $AppRc).LastWriteTimeUtc -gt $ResTime) -or ((Get-Item $Manifest).LastWriteTimeUtc -gt $ResTime)) {
+            $NeedRes = $true
+        }
+    }
+    if ($NeedRes) {
+        & windres -I (Join-Path $RepoRoot "src") -O coff $AppRc -o $AppResObj
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to compile src/app.rc via windres"
+            exit $LASTEXITCODE
+        }
+    }
+
+    $AppSrcCpp = @($MainCpp)
+    $PlatformDir = Join-Path $RepoRoot "src\platform"
+    $UiDir = Join-Path $RepoRoot "src\ui"
+    if (Test-Path $PlatformDir) {
+        $AppSrcCpp += @(Get-ChildItem -Path $PlatformDir -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
+    }
+    if (Test-Path $UiDir) {
+        $AppSrcCpp += @(Get-ChildItem -Path $UiDir -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
+    }
+
+    $AppBatch = Build-ObjectBatch -CppFiles $AppSrcCpp -CompileFlags $Win32Flags
+    $AppExe = Join-Path $BuildDir "PinNotes.exe"
+    $AppLinkFlags = @("-mwindows", "-municode") + $Win32Libs
+    Invoke-LinkIfNeeded -ObjFiles ($SharedCoreObjs + $AppBatch.Objects + @($AppResObj)) -OutExe $AppExe -ExtraLinkFlags $AppLinkFlags -ForceLink ($SharedCoreChanged -or $AppBatch.CompiledAny -or $NeedRes)
+    Write-Output "Built $AppExe"
 }

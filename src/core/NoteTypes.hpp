@@ -19,6 +19,11 @@ enum class NoteFormat {
     PlainText,
 };
 
+enum class ChaptersVisibility {
+    Expanded,
+    Collapsed,
+};
+
 enum class LayerMode {
     Normal,
     AlwaysOnTop,
