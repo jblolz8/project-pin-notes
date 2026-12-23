@@ -1,0 +1,146 @@
+#pragma once
+
+#include "core/LayoutModel.hpp"
+#include "core/NoteTypes.hpp"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d2d1.h>
+
+#include <array>
+#include <string_view>
+
+namespace pin_notes::ui {
+
+inline constexpr float kMinBaseBodyFontDip = 16.0f;
+
+// Tunable default user-facing copy constants for DEC-013 and DEC-014.
+inline constexpr std::wstring_view kDefaultWatcherCapWarningText =
+    L"Live file sync limit reached (62 folders max). Some opened notes will not auto-reload "
+    L"until reloaded manually.";
+inline constexpr std::wstring_view kDefaultWatcherOfflineWarningText =
+    L"Some watched folders are currently unavailable. External edits will not auto-reload "
+    L"until folder access is restored.";
+inline constexpr std::wstring_view kDefaultStartupPolicyBlockedTitle =
+    L"Pin Notes — Run on Startup";
+inline constexpr std::wstring_view kDefaultStartupPolicyBlockedMessage =
+    L"Windows policy prevented updating the Run on Startup registry entry. Your startup "
+    L"setting was not changed.";
+
+// Data-driven 100%-opaque palette tokens (default: authentic Windows 98 Classic).
+struct ThemePalette {
+    COLORREF chrome_face = RGB(212, 208, 200);           // #D4D0C8 3D face
+    COLORREF highlight = RGB(255, 255, 255);             // #FFFFFF outer raised highlight
+    COLORREF shadow = RGB(128, 128, 128);                // #808080 3D shadow
+    COLORREF dark_shadow = RGB(0, 0, 0);                 // #000000 3D dark shadow
+
+    COLORREF title_active_left = RGB(0, 0, 128);         // #000080 active caption start
+    COLORREF title_active_right = RGB(16, 132, 208);     // #1084D0 active caption end
+    COLORREF title_inactive_left = RGB(128, 128, 128);   // #808080 inactive caption start
+    COLORREF title_inactive_right = RGB(181, 181, 181);  // #B5B5B5 inactive caption end
+    COLORREF title_text = RGB(255, 255, 255);            // #FFFFFF active caption text
+    COLORREF title_inactive_text = RGB(212, 208, 200);   // #D4D0C8 inactive caption text
+
+    COLORREF surface = RGB(255, 255, 255);               // #FFFFFF document/editor well
+    COLORREF panel_bg = RGB(212, 208, 200);              // #D4D0C8 sidebar/chrome surface
+    COLORREF list_bg = RGB(255, 255, 255);               // #FFFFFF list/search control well
+    COLORREF text_primary = RGB(0, 0, 0);                // #000000 primary body/UI text
+    COLORREF text_muted = RGB(96, 96, 96);               // #606060 secondary/muted text
+
+    COLORREF selection_bg = RGB(10, 36, 106);            // #0A246A classic highlight blue
+    COLORREF selection_text = RGB(255, 255, 255);        // #FFFFFF text on selection_bg
+    COLORREF hyperlink = RGB(0, 0, 238);                 // #0000EE classic hyperlink blue
+
+    COLORREF code_well_bg = RGB(244, 242, 236);          // #F4F2EC inline/fenced code well
+    COLORREF code_well_border = RGB(160, 160, 160);      // #A0A0A0 subtle code well border
+    COLORREF blockquote_bar = RGB(128, 128, 128);        // #808080 blockquote accent stripe
+    COLORREF blockquote_bg = RGB(247, 245, 240);         // #F7F5F0 subtle blockquote fill
+    COLORREF rule_line = RGB(128, 128, 128);             // #808080 horizontal rule
+
+    COLORREF banner_warning_bg = RGB(255, 255, 225);     // #FFFFE1 classic Win98 InfoTip yellow
+    COLORREF banner_warning_border = RGB(128, 128, 128); // #808080 banner border
+    COLORREF banner_warning_text = RGB(0, 0, 0);         // #000000 banner text
+    COLORREF banner_error_bg = RGB(255, 232, 232);       // #FFE8E8 missing/error banner fill
+    COLORREF banner_error_text = RGB(128, 0, 0);         // #800000 missing/error banner text
+    COLORREF checkbox_check = RGB(0, 0, 128);            // #000080 task checkbox mark
+};
+
+struct TypographyMetrics {
+    float base_body_dip = kMinBaseBodyFontDip;  // 16px minimum base body size
+    float code_dip = kMinBaseBodyFontDip;       // 16px inline & fenced code size
+    float ui_chrome_dip = 12.0f;                // Compact Win98 title bar / chrome controls
+    std::array<float, 6> heading_dips = {28.0f, 24.0f, 20.0f, 18.0f, 17.0f, 16.0f};
+
+    constexpr float heading_dip(int level) const noexcept {
+        if (level <= 1) {
+            return heading_dips[0];
+        }
+        if (level >= 6) {
+            return heading_dips[5];
+        }
+        return heading_dips[static_cast<std::size_t>(level - 1)];
+    }
+};
+
+struct Theme {
+    ThemePalette palette{};
+    TypographyMetrics typography{};
+    float splitter_thickness_dip = 3.0f;
+    float window_opacity = 1.0f;  // Strictly 100% opaque in v1.
+};
+
+struct Win98ChromeMetrics {
+    float outer_inset_dip = 5.0f;   // 2px raised 3D outer frame + 3px #D4D0C8 gutter (0 when maximized)
+    float title_strip_dip = 22.0f;  // Compact classic Win98 title strip inside the inset
+    float title_gap_dip = 2.0f;     // Thin #D4D0C8 separator between title bar and sunken panels
+    float button_pad_dip = 2.0f;    // Inner button padding (5 + 2 = 7px >= 6px resize border at 100% DPI)
+    int caption_height_dip = 27;    // Total caption height from window top for ChromeHitConfig
+};
+
+// Returns the immutable default 100%-opaque Windows 98 Classic theme.
+const Theme& default_win98_theme() noexcept;
+
+// Converts a Win32 COLORREF to a 100%-opaque Direct2D color (a = 1.0f).
+D2D1_COLOR_F to_d2d_color(COLORREF color) noexcept;
+
+// Returns Win98 outer frame/gutter/caption geometry metrics for restored vs maximized windows.
+Win98ChromeMetrics win98_chrome_metrics(bool maximized) noexcept;
+
+// Computes 3-panel Main Window geometry with Win98 outer frame inset, delegating to core::compute_main_layout.
+core::MainWindowLayout compute_win98_main_layout(core::SizeDip client_dip,
+                                                 core::NoteFormat format,
+                                                 core::ChaptersVisibility chapters,
+                                                 bool maximized) noexcept;
+
+// Computes 2-panel Pop-Out Window geometry with Win98 outer frame inset, delegating to core::compute_popout_layout.
+core::PopOutWindowLayout compute_win98_popout_layout(core::SizeDip client_dip,
+                                                     core::NoteFormat format,
+                                                     core::ChaptersVisibility chapters,
+                                                     bool maximized) noexcept;
+
+// Coordinate conversion helpers between client DIPs and physical Win32 pixels.
+int dip_to_px(float dip, float dpi_scale) noexcept;
+RECT to_win_rect(const core::RectDip& r, float dpi_scale) noexcept;
+RECT to_win_rect(const core::RectPx& r) noexcept;
+
+// Authentic Win98 2px 3D bevel drawing (EDGE_SUNKEN when sunken == true, EDGE_RAISED otherwise).
+void draw_bevel(HDC dc,
+                const RECT& rc,
+                bool sunken,
+                HPEN pen_hi,
+                HPEN pen_face,
+                HPEN pen_sh,
+                HPEN pen_dark) noexcept;
+
+// Stepped horizontal gradient fill for classic Win98 active/inactive title bars.
+void fill_horizontal_gradient(HDC dc,
+                              const RECT& rc,
+                              COLORREF left_color,
+                              COLORREF right_color) noexcept;
+
+}  // namespace pin_notes::ui

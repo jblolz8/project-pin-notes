@@ -3,6 +3,7 @@
 #include "platform/AppPaths.hpp"
 #include "platform/Utf8Win32.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
@@ -17,7 +18,6 @@ namespace {
 constexpr DWORD kWatchNotifyFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
                                      FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_CREATION;
 constexpr std::size_t kWatchBufferBytes = 16384;
-constexpr std::size_t kMaxWatchedDirs = MAXIMUM_WAIT_OBJECTS - 2;
 
 bool has_embedded_nul(std::wstring_view text) noexcept {
     return text.find(L'\0') != std::wstring_view::npos;
@@ -179,9 +179,13 @@ void parse_notify_buffer(const DirWatch& dir,
     }
 }
 
-std::vector<DesiredDirSpec> build_desired_dir_specs(const std::vector<WatchedFileEntry>& entries) {
-    std::unordered_map<std::string, std::size_t> dir_index_by_key;
+struct DesiredDirTable {
     std::vector<DesiredDirSpec> specs;
+    std::unordered_map<std::string, std::size_t> index_by_key;
+};
+
+DesiredDirTable build_desired_dir_specs(const std::vector<WatchedFileEntry>& entries) {
+    DesiredDirTable table{};
 
     for (const auto& entry : entries) {
         const auto split = split_parent_and_filename(entry.abs_path);
@@ -211,45 +215,37 @@ std::vector<DesiredDirSpec> build_desired_dir_specs(const std::vector<WatchedFil
             continue;
         }
 
-        auto it = dir_index_by_key.find(dir_key);
-        if (it == dir_index_by_key.end()) {
-            if (specs.size() >= kMaxWatchedDirs) {
-                continue;
-            }
+        auto it = table.index_by_key.find(dir_key);
+        if (it == table.index_by_key.end()) {
             DesiredDirSpec spec{};
             spec.dir_key = dir_key;
             spec.dir_path = split->parent_dir;
             spec.tracked_by_filename.emplace(fname_key, std::move(canonical_file_key));
-            dir_index_by_key.emplace(dir_key, specs.size());
-            specs.push_back(std::move(spec));
+            table.index_by_key.emplace(dir_key, table.specs.size());
+            table.specs.push_back(std::move(spec));
         } else {
-            specs[it->second].tracked_by_filename.insert_or_assign(fname_key,
-                                                                   std::move(canonical_file_key));
+            table.specs[it->second].tracked_by_filename.insert_or_assign(
+                fname_key, std::move(canonical_file_key));
         }
     }
 
-    return specs;
+    return table;
 }
 
-void reconcile_dir_watches(std::vector<std::unique_ptr<DirWatch>>& active_watches,
-                           const std::vector<WatchedFileEntry>& entries) {
-    std::vector<DesiredDirSpec> desired = build_desired_dir_specs(entries);
+FileWatcherStatus reconcile_dir_watches(std::vector<std::unique_ptr<DirWatch>>& active_watches,
+                                        const std::vector<WatchedFileEntry>& entries) {
+    DesiredDirTable desired = build_desired_dir_specs(entries);
 
-    std::unordered_map<std::string, std::size_t> desired_by_key;
-    desired_by_key.reserve(desired.size());
-    for (std::size_t i = 0; i < desired.size(); ++i) {
-        desired_by_key.emplace(desired[i].dir_key, i);
-    }
-
-    std::vector<bool> consumed(desired.size(), false);
+    std::vector<bool> consumed(desired.specs.size(), false);
     std::vector<std::unique_ptr<DirWatch>> kept;
-    kept.reserve(desired.size());
+    kept.reserve(std::min(desired.specs.size(), kMaxWatchedDirs));
 
     // Keep unchanged directory watches armed in place, updating only their tracked filenames.
     for (auto& existing : active_watches) {
-        const auto it = desired_by_key.find(existing->dir_key);
-        if (it != desired_by_key.end()) {
-            existing->tracked_by_filename = std::move(desired[it->second].tracked_by_filename);
+        const auto it = desired.index_by_key.find(existing->dir_key);
+        if (it != desired.index_by_key.end() && kept.size() < kMaxWatchedDirs) {
+            existing->tracked_by_filename =
+                std::move(desired.specs[it->second].tracked_by_filename);
             consumed[it->second] = true;
             kept.push_back(std::move(existing));
         }
@@ -258,31 +254,43 @@ void reconcile_dir_watches(std::vector<std::unique_ptr<DirWatch>>& active_watche
 
     active_watches = std::move(kept);
 
+    FileWatcherStatus status{};
+
     // Open and arm only newly added directories (respecting kMaxWatchedDirs).
-    for (std::size_t i = 0; i < desired.size(); ++i) {
-        if (consumed[i] || active_watches.size() >= kMaxWatchedDirs) {
+    for (std::size_t i = 0; i < desired.specs.size(); ++i) {
+        if (consumed[i]) {
+            continue;
+        }
+        if (active_watches.size() >= kMaxWatchedDirs) {
+            ++status.skipped_over_cap_dirs;
             continue;
         }
         auto dw = std::make_unique<DirWatch>();
-        dw->dir_key = std::move(desired[i].dir_key);
-        dw->dir_path = std::move(desired[i].dir_path);
-        dw->tracked_by_filename = std::move(desired[i].tracked_by_filename);
+        dw->dir_key = std::move(desired.specs[i].dir_key);
+        dw->dir_path = std::move(desired.specs[i].dir_path);
+        dw->tracked_by_filename = std::move(desired.specs[i].tracked_by_filename);
         dw->dir_handle.reset(::CreateFileW(
             dw->dir_path.c_str(), FILE_LIST_DIRECTORY,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
         if (!dw->dir_handle) {
+            ++status.failed_dirs;
             continue;
         }
         dw->io_event.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
         if (!dw->io_event) {
+            ++status.failed_dirs;
             continue;
         }
         if (!dw->arm_read()) {
+            ++status.failed_dirs;
             continue;
         }
         active_watches.push_back(std::move(dw));
     }
+
+    status.active_dirs = active_watches.size();
+    return status;
 }
 
 }  // namespace
@@ -425,6 +433,7 @@ void FileWatcher::stop() noexcept {
         worker_running_ = false;
         notify_hwnd_ = nullptr;
         notify_msg_ = 0;
+        status_ = FileWatcherStatus{};
     }
     config_cv_.notify_all();
 
@@ -471,6 +480,11 @@ bool FileWatcher::is_running() const noexcept {
 UINT FileWatcher::notify_message() const noexcept {
     std::lock_guard<std::mutex> lock(config_mutex_);
     return notify_msg_;
+}
+
+FileWatcherStatus FileWatcher::status() const noexcept {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return status_;
 }
 
 void FileWatcher::mark_dirty_and_notify(const std::vector<std::string>& keys) {
@@ -523,10 +537,12 @@ void FileWatcher::worker_main() {
             if (::WaitForSingleObject(stop_event_.get(), 0) == WAIT_OBJECT_0) {
                 return false;
             }
-            reconcile_dir_watches(active_watches, snapshot);
+            const FileWatcherStatus reconciled_status =
+                reconcile_dir_watches(active_watches, snapshot);
 
             {
                 std::lock_guard<std::mutex> lock(config_mutex_);
+                status_ = reconciled_status;
                 applied_generation_ = gen;
                 const bool up_to_date = (config_generation_ == gen);
                 config_cv_.notify_all();
@@ -599,12 +615,15 @@ void FileWatcher::worker_main() {
                     }
                 }
 
-                if (!batch_dirty.empty()) {
-                    mark_dirty_and_notify(batch_dirty);
-                }
                 if (remove_watch) {
                     active_watches.erase(active_watches.begin() +
                                          static_cast<std::ptrdiff_t>(idx));
+                    std::lock_guard<std::mutex> lock(config_mutex_);
+                    status_.active_dirs = active_watches.size();
+                    ++status_.failed_dirs;
+                }
+                if (!batch_dirty.empty()) {
+                    mark_dirty_and_notify(batch_dirty);
                 }
                 continue;
             }
@@ -618,6 +637,7 @@ void FileWatcher::worker_main() {
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
         worker_running_ = false;
+        status_ = FileWatcherStatus{};
     }
     config_cv_.notify_all();
 }

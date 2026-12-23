@@ -8,6 +8,7 @@
 #include "platform/WindowLayerManager.hpp"
 #include "resource.h"
 #include "ui/BorderlessChrome.hpp"
+#include "ui/Theme.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -36,69 +37,6 @@ constexpr int kMinWindowWidthDip = 360;
 constexpr int kMinWindowHeightDip = 240;
 constexpr UINT_PTR kFileWatcherDebounceTimerId = 1;
 
-// Authentic Windows 98 Classic 100%-opaque palette tokens.
-constexpr COLORREF kColorChrome = RGB(212, 208, 200);            // #D4D0C8 3D face
-constexpr COLORREF kColorTitleActiveLeft = RGB(0, 0, 128);       // #000080
-constexpr COLORREF kColorTitleActiveRight = RGB(16, 132, 208);   // #1084D0
-constexpr COLORREF kColorTitleInactiveLeft = RGB(128, 128, 128); // #808080
-constexpr COLORREF kColorTitleInactiveRight = RGB(181, 181, 181);// #B5B5B5
-constexpr COLORREF kColorHighlight = RGB(255, 255, 255);         // #FFFFFF
-constexpr COLORREF kColorShadow = RGB(128, 128, 128);            // #808080
-constexpr COLORREF kColorDarkShadow = RGB(0, 0, 0);              // #000000
-constexpr COLORREF kColorSurface = RGB(255, 255, 255);           // #FFFFFF
-constexpr COLORREF kColorText = RGB(0, 0, 0);
-constexpr COLORREF kColorTitleText = RGB(255, 255, 255);
-
-struct Win98ChromeMetrics {
-    float outer_inset_dip = 5.0f;   // 2px raised 3D outer frame + 3px #D4D0C8 gutter (0 when maximized)
-    float title_strip_dip = 22.0f;  // Compact classic Win98 title strip inside the inset
-    float title_gap_dip = 2.0f;     // Thin #D4D0C8 separator between title bar and sunken panels
-    float button_pad_dip = 2.0f;    // Inner button padding (5 + 2 = 7px >= 6px resize border at 100% DPI)
-    int caption_height_dip = 27;    // Total caption height from window top for ChromeHitConfig
-};
-
-Win98ChromeMetrics win98_chrome_metrics(bool maximized) noexcept {
-    Win98ChromeMetrics m{};
-    m.outer_inset_dip = maximized ? 0.0f : 5.0f;
-    m.title_strip_dip = 22.0f;
-    m.title_gap_dip = 2.0f;
-    m.button_pad_dip = 2.0f;
-    m.caption_height_dip = static_cast<int>(std::lround(m.outer_inset_dip + m.title_strip_dip));
-    return m;
-}
-
-MainWindowLayout compute_win98_layout(SizeDip client_dip, bool maximized) noexcept {
-    const Win98ChromeMetrics cm = win98_chrome_metrics(maximized);
-    const float inset = cm.outer_inset_dip;
-    const SizeDip inner_dip{
-        std::max(0.0f, client_dip.width - inset * 2.0f),
-        std::max(0.0f, client_dip.height - inset * 2.0f),
-    };
-
-    LayoutMetrics metrics{};
-    metrics.title_bar_height = cm.title_strip_dip + cm.title_gap_dip;
-    metrics.splitter_thickness = 3.0f;
-
-    MainWindowLayout layout =
-        compute_main_layout(inner_dip, NoteFormat::Markdown, ChaptersVisibility::Expanded, metrics);
-
-    auto shift_rect = [inset](RectDip& r) noexcept {
-        if (!r.empty()) {
-            r.x += inset;
-            r.y += inset;
-        }
-    };
-
-    shift_rect(layout.title_bar);
-    layout.title_bar.height = std::min(layout.title_bar.height, cm.title_strip_dip);
-    shift_rect(layout.left_panel);
-    shift_rect(layout.left_splitter);
-    shift_rect(layout.middle_panel);
-    shift_rect(layout.chapters_splitter);
-    shift_rect(layout.chapters_panel);
-    return layout;
-}
-
 enum class TitleButtonId : std::size_t {
     LayerNormal = 0,
     LayerTop = 1,
@@ -116,93 +54,10 @@ struct TitleButton {
     bool active = false;
 };
 
-int dip_to_px(float dip, float dpi_scale) noexcept {
-    return static_cast<int>(std::lround(static_cast<double>(dip) * static_cast<double>(dpi_scale)));
-}
-
-RECT to_win_rect(const RectDip& r, float dpi_scale) noexcept {
-    const int left = dip_to_px(r.x, dpi_scale);
-    const int top = dip_to_px(r.y, dpi_scale);
-    const int right = dip_to_px(r.x + r.width, dpi_scale);
-    const int bottom = dip_to_px(r.y + r.height, dpi_scale);
-    return RECT{left, top, right, bottom};
-}
-
-RECT to_win_rect(const RectPx& r) noexcept {
-    return RECT{r.x, r.y, r.x + r.width, r.y + r.height};
-}
-
 bool contains_px(const RectPx& r, int x, int y) noexcept {
     return r.width > 0 && r.height > 0 &&
            x >= r.x && x < r.x + r.width &&
            y >= r.y && y < r.y + r.height;
-}
-
-void draw_bevel(HDC dc, const RECT& rc, bool sunken,
-                HPEN pen_hi, HPEN pen_face, HPEN pen_sh, HPEN pen_dark) noexcept {
-    if (rc.right - rc.left < 2 || rc.bottom - rc.top < 2) {
-        return;
-    }
-
-    // Authentic Win98 3D bevel polarity:
-    //  - EDGE_SUNKEN: outer TL=#808080, inner TL=#000000, outer BR=#FFFFFF, inner BR=#D4D0C8
-    //  - EDGE_RAISED: outer TL=#FFFFFF, inner TL=#D4D0C8, outer BR=#000000, inner BR=#808080
-    HGDIOBJ old_pen = ::SelectObject(dc, sunken ? pen_sh : pen_hi);
-    ::MoveToEx(dc, rc.left, rc.bottom - 1, nullptr);
-    ::LineTo(dc, rc.left, rc.top);
-    ::LineTo(dc, rc.right - 1, rc.top);
-
-    ::SelectObject(dc, sunken ? pen_hi : pen_dark);
-    ::MoveToEx(dc, rc.right - 1, rc.top, nullptr);
-    ::LineTo(dc, rc.right - 1, rc.bottom - 1);
-    ::LineTo(dc, rc.left - 1, rc.bottom - 1);
-
-    if (rc.right - rc.left >= 4 && rc.bottom - rc.top >= 4) {
-        ::SelectObject(dc, sunken ? pen_dark : pen_face);
-        ::MoveToEx(dc, rc.left + 1, rc.bottom - 2, nullptr);
-        ::LineTo(dc, rc.left + 1, rc.top + 1);
-        ::LineTo(dc, rc.right - 2, rc.top + 1);
-
-        ::SelectObject(dc, sunken ? pen_face : pen_sh);
-        ::MoveToEx(dc, rc.right - 2, rc.top + 1, nullptr);
-        ::LineTo(dc, rc.right - 2, rc.bottom - 2);
-        ::LineTo(dc, rc.left, rc.bottom - 2);
-    }
-
-    ::SelectObject(dc, old_pen);
-}
-
-void fill_horizontal_gradient(HDC dc, const RECT& rc,
-                              COLORREF left_color, COLORREF right_color) noexcept {
-    const int width = static_cast<int>(rc.right - rc.left);
-    if (width <= 0 || rc.bottom <= rc.top) {
-        return;
-    }
-
-    const int steps = std::min(width, 64);
-    const int denom = std::max(1, steps - 1);
-    HBRUSH dc_brush = static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
-
-    const int r0 = GetRValue(left_color);
-    const int g0 = GetGValue(left_color);
-    const int b0 = GetBValue(left_color);
-    const int r1 = GetRValue(right_color);
-    const int g1 = GetGValue(right_color);
-    const int b1 = GetBValue(right_color);
-
-    for (int i = 0; i < steps; ++i) {
-        const int x0 = rc.left + (i * width) / steps;
-        const int x1 = rc.left + ((i + 1) * width) / steps;
-        if (x1 <= x0) {
-            continue;
-        }
-        const BYTE r = static_cast<BYTE>(r0 + ((r1 - r0) * i) / denom);
-        const BYTE g = static_cast<BYTE>(g0 + ((g1 - g0) * i) / denom);
-        const BYTE b = static_cast<BYTE>(b0 + ((b1 - b0) * i) / denom);
-        ::SetDCBrushColor(dc, RGB(r, g, b));
-        const RECT band{x0, rc.top, x1, rc.bottom};
-        ::FillRect(dc, &band, dc_brush);
-    }
 }
 
 const wchar_t* layer_mode_name(LayerMode mode) noexcept {
@@ -222,12 +77,12 @@ public:
     explicit Stage2LiveShell(UINT single_instance_wakeup_msg)
         : taskbar_created_msg_(::RegisterWindowMessageW(L"TaskbarCreated")),
           single_instance_wakeup_msg_(single_instance_wakeup_msg),
-          brush_chrome_(::CreateSolidBrush(kColorChrome)),
-          brush_surface_(::CreateSolidBrush(kColorSurface)),
-          pen_highlight_(::CreatePen(PS_SOLID, 1, kColorHighlight)),
-          pen_face_(::CreatePen(PS_SOLID, 1, kColorChrome)),
-          pen_shadow_(::CreatePen(PS_SOLID, 1, kColorShadow)),
-          pen_dark_shadow_(::CreatePen(PS_SOLID, 1, kColorDarkShadow)) {}
+          brush_chrome_(::CreateSolidBrush(default_win98_theme().palette.chrome_face)),
+          brush_surface_(::CreateSolidBrush(default_win98_theme().palette.surface)),
+          pen_highlight_(::CreatePen(PS_SOLID, 1, default_win98_theme().palette.highlight)),
+          pen_face_(::CreatePen(PS_SOLID, 1, default_win98_theme().palette.chrome_face)),
+          pen_shadow_(::CreatePen(PS_SOLID, 1, default_win98_theme().palette.shadow)),
+          pen_dark_shadow_(::CreatePen(PS_SOLID, 1, default_win98_theme().palette.dark_shadow)) {}
 
     bool create(HINSTANCE instance, int cmd_show) {
         instance_ = instance;
@@ -352,7 +207,11 @@ private:
             static_cast<float>(width) / scale,
             static_cast<float>(height) / scale,
         };
-        const RECT title_rc = to_win_rect(compute_win98_layout(client_dip, zoomed).title_bar, scale);
+        const RECT title_rc = to_win_rect(
+            compute_win98_main_layout(client_dip, NoteFormat::Markdown,
+                                      ChaptersVisibility::Expanded, zoomed)
+                .title_bar,
+            scale);
         const int title_top = static_cast<int>(title_rc.top);
         const int title_h = static_cast<int>(title_rc.bottom - title_rc.top);
         const int pad = std::max(2, dip_to_px(cm.button_pad_dip, scale));
@@ -461,7 +320,9 @@ private:
             static_cast<float>(width) / scale,
             static_cast<float>(height) / scale,
         };
-        const MainWindowLayout layout = compute_win98_layout(client_dip, zoomed);
+        const MainWindowLayout layout = compute_win98_main_layout(
+            client_dip, NoteFormat::Markdown, ChaptersVisibility::Expanded, zoomed);
+        const ThemePalette& pal = default_win98_theme().palette;
 
         // 1. Base authentic Win98 #D4D0C8 chrome & outer gutter fill.
         ::FillRect(dc, &cr, brush_chrome_.get());
@@ -470,8 +331,8 @@ private:
         const RECT title_rc = to_win_rect(layout.title_bar, scale);
         fill_horizontal_gradient(
             dc, title_rc,
-            active_ ? kColorTitleActiveLeft : kColorTitleInactiveLeft,
-            active_ ? kColorTitleActiveRight : kColorTitleInactiveRight);
+            active_ ? pal.title_active_left : pal.title_inactive_left,
+            active_ ? pal.title_active_right : pal.title_inactive_right);
 
         const int title_h = static_cast<int>(title_rc.bottom - title_rc.top);
         const int icon_draw_px = (title_h > 2) ? std::min(title_h - 2, titlebar_icon_px_) : 0;
@@ -485,7 +346,7 @@ private:
 
         HGDIOBJ old_font = ::SelectObject(dc, font_ui_.get());
         ::SetBkMode(dc, TRANSPARENT);
-        ::SetTextColor(dc, kColorTitleText);
+        ::SetTextColor(dc, pal.title_text);
         RECT title_text_rc = title_rc;
         title_text_rc.left = icon_x + ((draw_icon != nullptr && icon_draw_px > 0)
                                            ? (icon_draw_px + dip_to_px(5.0f, scale))
@@ -500,7 +361,7 @@ private:
         }
 
         // 3. Interactive title bar buttons.
-        ::SetTextColor(dc, kColorText);
+        ::SetTextColor(dc, pal.text_primary);
         for (std::size_t i = 0; i < buttons_.size(); ++i) {
             const TitleButton& btn = buttons_[i];
             const RECT brc = to_win_rect(btn.rect);

@@ -13,6 +13,7 @@
 #include <windows.h>
 
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -26,6 +27,7 @@ namespace pin_notes::platform {
 
 inline constexpr UINT kDefaultFileWatcherNotifyMessage = WM_APP + 102;
 inline constexpr UINT kDefaultFileWatcherDebounceMs = 100;
+inline constexpr std::size_t kMaxWatchedDirs = MAXIMUM_WAIT_OBJECTS - 2;
 
 struct WatchedFileEntry {
     // Canonical UTF-8 key matching NoteStore / SelfWriteTracker.
@@ -47,6 +49,17 @@ struct FileProbeResult {
     core::SyncDecision decision{};
     std::optional<std::string> raw_bytes;
     FileProbeStatus status = FileProbeStatus::Ok;
+};
+
+// Snapshot of the watcher's last directory reconciliation plus any live worker evictions.
+// Previously active watches retain kMaxWatchedDirs cap priority across reconfigurations;
+// stop() and worker exit reset all counters back to zero.
+struct FileWatcherStatus {
+    std::size_t active_dirs = 0;
+    std::size_t skipped_over_cap_dirs = 0;
+    std::size_t failed_dirs = 0;
+
+    constexpr bool operator==(const FileWatcherStatus&) const noexcept = default;
 };
 
 // UI-thread debounce helper: probes abs_path on disk after a watcher notification,
@@ -86,6 +99,7 @@ public:
 
     bool is_running() const noexcept;
     UINT notify_message() const noexcept;
+    FileWatcherStatus status() const noexcept;
 
 private:
     void worker_main();
@@ -99,6 +113,7 @@ private:
     bool worker_running_ = false;
     HWND notify_hwnd_ = nullptr;
     UINT notify_msg_ = 0;
+    FileWatcherStatus status_{};
 
     UniqueHandle stop_event_{};
     UniqueHandle reconfig_event_{};

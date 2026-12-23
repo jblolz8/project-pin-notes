@@ -186,7 +186,7 @@ $Win32Flags = @(
     "-I", (Join-Path $RepoRoot "src"),
     "-I", $Md4cDir
 )
-$Win32Libs = @("-luser32", "-lgdi32", "-lshell32", "-lole32", "-ladvapi32", "-luuid")
+$Win32Libs = @("-luser32", "-lgdi32", "-lshell32", "-lole32", "-ladvapi32", "-luuid", "-ld2d1", "-ldwrite", "-lcomdlg32")
 
 # 5. Win32 platform integration test target (-TestPlatform)
 if ($TestPlatform) {

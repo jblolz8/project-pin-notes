@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 #include <objbase.h>
+#include <unknwn.h>
 
 #include <cstddef>
 #include <type_traits>
@@ -163,9 +164,104 @@ struct MemoryDcTraits {
     }
 };
 
+struct HModuleTraits {
+    static bool is_valid(HMODULE handle) noexcept {
+        return handle != nullptr;
+    }
+
+    static void close(HMODULE handle) noexcept {
+        ::FreeLibrary(handle);
+    }
+};
+
+// Move-only RAII smart pointer for Win32/Direct2D/DirectWrite COM interfaces.
+// Calls Release() on destruction/reset; put() resets any existing interface first so COM
+// out-parameters never leak.
+template <typename T>
+class UniqueComPtr {
+public:
+    UniqueComPtr() noexcept = default;
+    UniqueComPtr(std::nullptr_t) noexcept {}
+
+    explicit UniqueComPtr(T* ptr) noexcept
+        : ptr_(ptr) {}
+
+    ~UniqueComPtr() noexcept {
+        reset();
+    }
+
+    UniqueComPtr(const UniqueComPtr&) = delete;
+    UniqueComPtr& operator=(const UniqueComPtr&) = delete;
+
+    UniqueComPtr(UniqueComPtr&& other) noexcept
+        : ptr_(other.release()) {}
+
+    UniqueComPtr& operator=(UniqueComPtr&& other) noexcept {
+        if (this != &other) {
+            // Unconditionally release old even if ptr_ == other.ptr_: two distinct UniqueComPtr
+            // owners hold separate COM refcounts (e.g. DWriteCreateFactory SHARED / QueryInterface).
+            T* old = ptr_;
+            ptr_ = other.release();
+            if (old != nullptr) {
+                old->Release();
+            }
+        }
+        return *this;
+    }
+
+    T* get() const noexcept {
+        return ptr_;
+    }
+
+    T* operator->() const noexcept {
+        return ptr_;
+    }
+
+    T& operator*() const noexcept {
+        return *ptr_;
+    }
+
+    explicit operator bool() const noexcept {
+        return ptr_ != nullptr;
+    }
+
+    T* release() noexcept {
+        T* old = ptr_;
+        ptr_ = nullptr;
+        return old;
+    }
+
+    // Adopts new_ptr and releases any previously held interface; same-pointer reset is a no-op.
+    void reset(T* new_ptr = nullptr) noexcept {
+        T* old = ptr_;
+        ptr_ = new_ptr;
+        if (old != nullptr && old != ptr_) {
+            old->Release();
+        }
+    }
+
+    T** put() noexcept {
+        reset();
+        return &ptr_;
+    }
+
+    void** put_void() noexcept {
+        reset();
+        return reinterpret_cast<void**>(&ptr_);
+    }
+
+    void swap(UniqueComPtr& other) noexcept {
+        std::swap(ptr_, other.ptr_);
+    }
+
+private:
+    T* ptr_ = nullptr;
+};
+
 using UniqueHandle = UniqueWin32Resource<HANDLE, HandleTraits>;
 using UniqueHIcon = UniqueWin32Resource<HICON, HIconTraits>;
 using UniqueHMenu = UniqueWin32Resource<HMENU, HMenuTraits>;
+using UniqueHModule = UniqueWin32Resource<HMODULE, HModuleTraits>;
 using UniqueRegKey = UniqueWin32Resource<HKEY, RegKeyTraits>;
 using UniqueMemoryDc = UniqueWin32Resource<HDC, MemoryDcTraits>;
 
