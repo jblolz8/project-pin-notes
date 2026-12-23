@@ -303,7 +303,7 @@ TEST(MarkdownParser, AttributesAdversarialStringsAndEmptyConstructs_PreservedSaf
         if (escaped_href_doc.blocks[0].inlines.size() == 1u) {
             CHECK_EQ(escaped_href_doc.blocks[0].inlines[0].style, InlineStyle::Link);
             CHECK_EQ(escaped_href_doc.blocks[0].inlines[0].href,
-                     std::string("https://ex.com/a(b)?x=1&amp;y=2"));
+                     std::string("https://ex.com/a(b)?x=1&y=2"));
         }
     }
 

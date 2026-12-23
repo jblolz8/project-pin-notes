@@ -23,6 +23,114 @@ constexpr std::string_view kUtf8Replacement = "\xEF\xBF\xBD";
 constexpr std::size_t kMaxMarkdownBytes =
     std::min<std::size_t>(std::numeric_limits<MD_SIZE>::max(), 256u * 1024u * 1024u);
 
+void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
+    if (cp == 0 || (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
+        out.append(kUtf8Replacement);
+        return;
+    }
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+void append_decoded_entity(std::string& out, std::string_view entity) {
+    if (entity.size() < 3 || entity.front() != '&' || entity.back() != ';') {
+        out.append(entity);
+        return;
+    }
+    const std::string_view inner = entity.substr(1, entity.size() - 2);
+    if (!inner.empty() && inner[0] == '#') {
+        if (inner.size() >= 2 && (inner[1] == 'x' || inner[1] == 'X')) {
+            const std::string_view digits = inner.substr(2);
+            if (!digits.empty() && digits.size() <= 6) {
+                std::uint32_t cp = 0;
+                bool valid = true;
+                for (char c : digits) {
+                    std::uint32_t d = 0;
+                    if (c >= '0' && c <= '9') {
+                        d = static_cast<std::uint32_t>(c - '0');
+                    } else if (c >= 'a' && c <= 'f') {
+                        d = static_cast<std::uint32_t>(10 + (c - 'a'));
+                    } else if (c >= 'A' && c <= 'F') {
+                        d = static_cast<std::uint32_t>(10 + (c - 'A'));
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                    cp = (cp << 4) | d;
+                }
+                if (valid) {
+                    append_utf8_codepoint(out, cp);
+                    return;
+                }
+            }
+        } else {
+            const std::string_view digits = inner.substr(1);
+            if (!digits.empty() && digits.size() <= 7) {
+                std::uint32_t cp = 0;
+                bool valid = true;
+                for (char c : digits) {
+                    if (c < '0' || c > '9') {
+                        valid = false;
+                        break;
+                    }
+                    cp = cp * 10u + static_cast<std::uint32_t>(c - '0');
+                }
+                if (valid) {
+                    append_utf8_codepoint(out, cp);
+                    return;
+                }
+            }
+        }
+        out.append(entity);
+        return;
+    }
+
+    struct NamedEntity {
+        std::string_view name;
+        std::string_view utf8;
+    };
+    static constexpr NamedEntity kNamedEntities[] = {
+        {"amp", "&"},
+        {"lt", "<"},
+        {"gt", ">"},
+        {"quot", "\""},
+        {"apos", "'"},
+        {"nbsp", "\xC2\xA0"},
+        {"ndash", "\xE2\x80\x93"},
+        {"mdash", "\xE2\x80\x94"},
+        {"hellip", "\xE2\x80\xA6"},
+        {"copy", "\xC2\xA9"},
+        {"reg", "\xC2\xAE"},
+        {"trade", "\xE2\x84\xA2"},
+        {"bull", "\xE2\x80\xA2"},
+        {"middot", "\xC2\xB7"},
+        {"lsquo", "\xE2\x80\x98"},
+        {"rsquo", "\xE2\x80\x99"},
+        {"ldquo", "\xE2\x80\x9C"},
+        {"rdquo", "\xE2\x80\x9D"},
+    };
+    for (const auto& entry : kNamedEntities) {
+        if (entry.name == inner) {
+            out.append(entry.utf8);
+            return;
+        }
+    }
+    out.append(entity);
+}
+
 std::string extract_attribute(const MD_ATTRIBUTE& attr) {
     if (attr.text == nullptr || attr.size == 0) {
         return {};
@@ -39,10 +147,13 @@ std::string extract_attribute(const MD_ATTRIBUTE& attr) {
         if (end < start || end > attr.size) {
             break;
         }
+        const std::string_view part(attr.text + start, static_cast<std::size_t>(end - start));
         if (attr.substr_types[i] == MD_TEXT_NULLCHAR) {
             out.append(kUtf8Replacement);
+        } else if (attr.substr_types[i] == MD_TEXT_ENTITY) {
+            append_decoded_entity(out, part);
         } else {
-            out.append(attr.text + start, static_cast<std::size_t>(end - start));
+            out.append(part);
         }
     }
     return out;
@@ -479,8 +590,17 @@ struct ParserState {
                 append_text(kUtf8Replacement);
                 last_was_nullchar = true;
                 return 0;
-            case MD_TEXT_NORMAL:
             case MD_TEXT_ENTITY:
+                last_was_nullchar = false;
+                if (text != nullptr && size > 0) {
+                    std::string decoded;
+                    decoded.reserve(static_cast<std::size_t>(size));
+                    append_decoded_entity(
+                        decoded, std::string_view(text, static_cast<std::size_t>(size)));
+                    append_text(decoded);
+                }
+                return 0;
+            case MD_TEXT_NORMAL:
             case MD_TEXT_CODE:
             case MD_TEXT_HTML:
             case MD_TEXT_LATEXMATH:

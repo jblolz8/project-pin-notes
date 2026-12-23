@@ -50,7 +50,7 @@ TEST(MarkdownParser, LinkExitSpanCoalescingAndAttributeExtractionContract) {
            InlineSpan{"https://auto.test", InlineStyle::Link, "https://auto.test"}));
     CHECK((doc.blocks[0].inlines[4] == InlineSpan{" ", InlineStyle::None, ""}));
     CHECK((doc.blocks[0].inlines[5] ==
-           InlineSpan{"q", InlineStyle::Link, "https://q.test/?a=1&amp;b=2"}));
+           InlineSpan{"q", InlineStyle::Link, "https://q.test/?a=1&b=2"}));
     CHECK((doc.blocks[0].inlines[6] == InlineSpan{" ", InlineStyle::None, ""}));
     CHECK((doc.blocks[0].inlines[7] ==
            InlineSpan{"pre alt post", InlineStyle::Link, "https://img-link.test"}));
@@ -63,6 +63,30 @@ TEST(MarkdownParser, LinkExitSpanCoalescingAndAttributeExtractionContract) {
     CHECK_EQ(doc.blocks[2].kind, BlockKind::CodeBlock);
     CHECK_EQ(doc.blocks[2].code_language, std::string(""));
     CHECK_EQ(doc.blocks[2].code_text, std::string("indented();\n"));
+}
+
+TEST(MarkdownParser, HtmlEntityDecodingInTextHeadingsLinksAndCode) {
+    const std::string md =
+        "# Tom &amp; Jerry &#x1F4CC;\n\n"
+        "A &lt; B &gt; C &quot;q&quot; &apos;s&apos; &#65; &#0; &#xD800; &unknownentity; `&amp;`\n\n"
+        "[go](https://ex.test/?x=1&amp;y=&#50;)\n";
+
+    const auto doc = parse_markdown(md, NoteFormat::Markdown);
+    REQUIRE(doc.ok);
+    REQUIRE(doc.headings.size() == 1u);
+    CHECK_EQ(doc.headings[0].plain_text, std::string("Tom & Jerry \xF0\x9F\x93\x8C"));
+
+    REQUIRE(doc.blocks.size() == 3u);
+    CHECK_EQ(doc.blocks[1].kind, BlockKind::Paragraph);
+    REQUIRE(doc.blocks[1].inlines.size() == 2u);
+    CHECK_EQ(doc.blocks[1].inlines[0].text,
+             std::string("A < B > C \"q\" 's' A \xEF\xBF\xBD \xEF\xBF\xBD &unknownentity; "));
+    // Inline code spans remain literal (not HTML-entity decoded).
+    CHECK_EQ(doc.blocks[1].inlines[1].style, InlineStyle::Code);
+    CHECK_EQ(doc.blocks[1].inlines[1].text, std::string("&amp;"));
+
+    REQUIRE(doc.blocks[2].inlines.size() == 1u);
+    CHECK_EQ(doc.blocks[2].inlines[0].href, std::string("https://ex.test/?x=1&y=2"));
 }
 
 TEST(MarkdownParser, ChapterHeadingSetextHardBreakContainerAndOrderContract) {
