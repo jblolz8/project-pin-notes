@@ -231,6 +231,16 @@ std::string canonicalize_windows_path_key_utf8(std::string_view path) {
         norm.push_back(c == '/' ? '\\' : ascii_tolower(c));
     }
 
+    // Strip Win32 extended-length prefixes (DEC-009):
+    // "\\?\unc\server\share\..." -> "\\server\share\..."
+    // "\\?\c:\..."               -> "c:\..."
+    if (norm.size() >= 8 && norm.compare(0, 8, "\\\\?\\unc\\") == 0) {
+        norm.erase(2, 6);
+    } else if (norm.size() >= 6 && norm.compare(0, 4, "\\\\?\\") == 0 &&
+               is_ascii_alpha(norm[4]) && norm[5] == ':') {
+        norm.erase(0, 4);
+    }
+
     std::string prefix;
     std::size_t idx = 0;
     bool has_root = false;

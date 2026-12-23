@@ -80,6 +80,17 @@ TEST(TextUtils, CanonicalWindowsPathAndFilename) {
     CHECK_EQ(extract_filename_utf8("plain.md"), std::string("plain.md"));
 }
 
+TEST(TextUtils, CanonicalWindowsPathExtendedLengthPrefixes) {
+    CHECK_EQ(canonicalize_windows_path_key_utf8("\\\\?\\C:\\Users\\Test\\..\\Notes\\Todo.MD"),
+             canonicalize_windows_path_key_utf8("C:\\Users\\Notes\\todo.md"));
+    CHECK_EQ(canonicalize_windows_path_key_utf8("//?/C:/Notes/./Todo.md"),
+             std::string("c:\\notes\\todo.md"));
+    CHECK_EQ(canonicalize_windows_path_key_utf8("\\\\?\\UNC\\Server\\Share\\sub\\..\\file.txt"),
+             canonicalize_windows_path_key_utf8("\\\\Server\\Share\\file.txt"));
+    CHECK_EQ(canonicalize_windows_path_key_utf8("\\\\?\\unc\\Server\\Share\\a.md"),
+             std::string("\\\\server\\share\\a.md"));
+}
+
 TEST(TextUtils, PatchTaskCheckboxBoundsAndFlipping) {
     std::string doc = "- [ ] buy milk\r\n- [X] done\n";
     CHECK(patch_task_checkbox(doc, 3));
