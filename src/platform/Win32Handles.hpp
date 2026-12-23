@@ -1,0 +1,178 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+
+#include <cstddef>
+#include <type_traits>
+#include <utility>
+
+namespace pin_notes::platform {
+
+// Explicit validity predicate for kernel HANDLEs (both nullptr and INVALID_HANDLE_VALUE are invalid).
+inline bool is_valid_handle(HANDLE handle) noexcept {
+    return handle != nullptr && handle != INVALID_HANDLE_VALUE;
+}
+
+template <typename HandleT, typename Traits>
+class UniqueWin32Resource {
+public:
+    UniqueWin32Resource() noexcept = default;
+
+    explicit UniqueWin32Resource(HandleT handle) noexcept
+        : handle_(Traits::is_valid(handle) ? handle : nullptr) {}
+
+    ~UniqueWin32Resource() noexcept {
+        reset();
+    }
+
+    UniqueWin32Resource(const UniqueWin32Resource&) = delete;
+    UniqueWin32Resource& operator=(const UniqueWin32Resource&) = delete;
+
+    UniqueWin32Resource(UniqueWin32Resource&& other) noexcept
+        : handle_(other.release()) {}
+
+    UniqueWin32Resource& operator=(UniqueWin32Resource&& other) noexcept {
+        if (this != &other) {
+            reset(other.release());
+        }
+        return *this;
+    }
+
+    HandleT get() const noexcept {
+        return Traits::is_valid(handle_) ? handle_ : nullptr;
+    }
+
+    explicit operator bool() const noexcept {
+        return Traits::is_valid(handle_);
+    }
+
+    HandleT release() noexcept {
+        HandleT old = handle_;
+        handle_ = nullptr;
+        return Traits::is_valid(old) ? old : nullptr;
+    }
+
+    void reset(HandleT new_handle = nullptr) noexcept {
+        HandleT old = handle_;
+        handle_ = Traits::is_valid(new_handle) ? new_handle : nullptr;
+        if (Traits::is_valid(old) && old != handle_) {
+            Traits::close(old);
+        }
+    }
+
+    HandleT* put() noexcept {
+        reset();
+        return &handle_;
+    }
+
+    void swap(UniqueWin32Resource& other) noexcept {
+        std::swap(handle_, other.handle_);
+    }
+
+private:
+    HandleT handle_ = nullptr;
+};
+
+struct HandleTraits {
+    static bool is_valid(HANDLE handle) noexcept {
+        return is_valid_handle(handle);
+    }
+
+    static void close(HANDLE handle) noexcept {
+        ::CloseHandle(handle);
+    }
+};
+
+struct HIconTraits {
+    static bool is_valid(HICON handle) noexcept {
+        return handle != nullptr;
+    }
+
+    static void close(HICON handle) noexcept {
+        ::DestroyIcon(handle);
+    }
+};
+
+struct HMenuTraits {
+    static bool is_valid(HMENU handle) noexcept {
+        return handle != nullptr;
+    }
+
+    static void close(HMENU handle) noexcept {
+        ::DestroyMenu(handle);
+    }
+};
+
+struct RegKeyTraits {
+    static bool is_valid(HKEY handle) noexcept {
+        return handle != nullptr;
+    }
+
+    static void close(HKEY handle) noexcept {
+        ::RegCloseKey(handle);
+    }
+};
+
+template <typename T>
+struct CoTaskMemTraits {
+    static bool is_valid(T* ptr) noexcept {
+        return ptr != nullptr;
+    }
+
+    static void close(T* ptr) noexcept {
+        ::CoTaskMemFree(ptr);
+    }
+};
+
+template <typename T>
+inline constexpr bool is_delete_object_handle_v =
+    std::is_same_v<T, HBRUSH> || std::is_same_v<T, HPEN> || std::is_same_v<T, HFONT> ||
+    std::is_same_v<T, HBITMAP> || std::is_same_v<T, HRGN> || std::is_same_v<T, HPALETTE> ||
+    std::is_same_v<T, HGDIOBJ>;
+
+template <typename T>
+struct GdiObjectTraits {
+    static_assert(is_delete_object_handle_v<T>,
+                  "UniqueGdiObject<T> requires a DeleteObject-compatible GDI handle "
+                  "(HBRUSH, HPEN, HFONT, HBITMAP, HRGN, HPALETTE, or HGDIOBJ).");
+
+    static bool is_valid(T handle) noexcept {
+        return handle != nullptr;
+    }
+
+    static void close(T handle) noexcept {
+        ::DeleteObject(handle);
+    }
+};
+
+// Strictly for memory/created DCs from CreateCompatibleDC / CreateDC (NEVER GetDC / ReleaseDC).
+struct MemoryDcTraits {
+    static bool is_valid(HDC handle) noexcept {
+        return handle != nullptr;
+    }
+
+    static void close(HDC handle) noexcept {
+        ::DeleteDC(handle);
+    }
+};
+
+using UniqueHandle = UniqueWin32Resource<HANDLE, HandleTraits>;
+using UniqueHIcon = UniqueWin32Resource<HICON, HIconTraits>;
+using UniqueHMenu = UniqueWin32Resource<HMENU, HMenuTraits>;
+using UniqueRegKey = UniqueWin32Resource<HKEY, RegKeyTraits>;
+using UniqueMemoryDc = UniqueWin32Resource<HDC, MemoryDcTraits>;
+
+template <typename T>
+using UniqueCoTaskMem = UniqueWin32Resource<T*, CoTaskMemTraits<T>>;
+
+template <typename T>
+using UniqueGdiObject = UniqueWin32Resource<T, GdiObjectTraits<T>>;
+
+}  // namespace pin_notes::platform
