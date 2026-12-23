@@ -15,7 +15,7 @@ Staged vertical milestones for building Pin Notes. **`[Foundry Core]`** items ta
 - [x] `[Foundry Core]` **Slice 1.1 — `NoteStore`:** Shared document model (**Temporary Notes** defaulting to `Untitled N.md`, **Opened Notes** with path deduplication, Clean/Dirty/Missing states, delete/close cascade events, multi-window observer bus)
 - [x] `[Foundry Core]` **Slice 1.2 — `SessionPersistence`:** Atomic UTF-8 `.md` temp-note files + zero-dependency UTF-8 key-value/INI session manifest (round-trip & corruption tests per [ADR-0004](adr/0004-zero-dep-persistence-and-line-endings.md))
 - [x] `[Foundry Core]` **Slice 1.3 — `MarkdownParser`:** `md4c` wrapper for the v1 `.md` subset (skipping parsing for `.txt`), **Chapters Panel** heading extraction (`#`–`######`), and exact byte-offset task-checkbox (`- [ ]` / `- [x]`) toggling preserving `CRLF`/`LF`
-- [ ] `[Foundry Core]` **Slice 1.4 — `SearchEngine`:** Fast multi-token case-insensitive AND keyword search across **Temporary Notes** and **Opened Notes** (title matches ranked above body-only matches)
+- [x] `[Foundry Core]` **Slice 1.4 — `SearchEngine`:** Fast multi-token case-insensitive AND keyword search across **Temporary Notes** and **Opened Notes** (title matches ranked above body-only matches)
 - [ ] `[Foundry Core]` **Slice 1.5 — `FileSyncPolicy`:** Pure state machine for Clean auto-reload, Dirty external-conflict preservation, **Missing Note** handling, and self-write suppression
 
 ## Stage 2 — Borderless Desktop Shell, Layering & Tray (Win32)
