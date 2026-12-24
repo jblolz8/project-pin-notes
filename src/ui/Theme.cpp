@@ -1,9 +1,13 @@
 #include "ui/Theme.hpp"
 
+#include "core/NoteStore.hpp"
+#include "platform/Utf8Win32.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <string>
 
 namespace pin_notes::ui {
 
@@ -718,6 +722,112 @@ void fill_horizontal_gradient(HDC dc,
         ::SetDCBrushColor(dc, RGB(r, g, b));
         const RECT band{x0, rc.top, x1, rc.bottom};
         ::FillRect(dc, &band, dc_brush);
+    }
+}
+
+void draw_note_display_title(HDC dc,
+                             const RECT& rc,
+                             const core::NoteRecord* rec,
+                             HFONT primary_font,
+                             HFONT secondary_font,
+                             COLORREF primary_ink,
+                             COLORREF secondary_ink,
+                             std::wstring_view empty_fallback) noexcept {
+    if (dc == nullptr || rc.right <= rc.left || rc.bottom <= rc.top) {
+        return;
+    }
+
+    std::wstring primary_w;
+    std::wstring secondary_w;
+    std::wstring suffix_w;
+    if (rec != nullptr) {
+        const core::NoteDisplayTitle parts = core::format_note_display_title(*rec);
+        if (auto conv = platform::utf8_to_wide(parts.primary); conv.has_value() && !conv->empty()) {
+            primary_w = std::move(*conv);
+        } else {
+            primary_w = L"Untitled";
+        }
+        if (!parts.secondary.empty()) {
+            if (auto conv_sec = platform::utf8_to_wide(parts.secondary);
+                conv_sec.has_value() && !conv_sec->empty()) {
+                secondary_w.reserve(conv_sec->size() + 1u);
+                secondary_w.push_back(L' ');
+                secondary_w.append(*conv_sec);
+            }
+        }
+        if (rec->sync.dirty) {
+            suffix_w += L" *";
+        }
+        if (rec->sync.missing) {
+            suffix_w += L" [Missing]";
+        }
+    } else {
+        primary_w.assign(empty_fallback);
+    }
+
+    HGDIOBJ prev_font =
+        (primary_font != nullptr) ? ::SelectObject(dc, primary_font) : nullptr;
+    const COLORREF prev_color = ::SetTextColor(dc, primary_ink);
+    constexpr UINT kDrawFlags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+
+    if (secondary_w.empty()) {
+        RECT draw_rc = rc;
+        if (suffix_w.empty()) {
+            ::DrawTextW(dc, primary_w.c_str(), static_cast<int>(primary_w.size()), &draw_rc,
+                        kDrawFlags);
+        } else {
+            std::wstring full_w;
+            full_w.reserve(primary_w.size() + suffix_w.size());
+            full_w.append(primary_w);
+            full_w.append(suffix_w);
+            ::DrawTextW(dc, full_w.c_str(), static_cast<int>(full_w.size()), &draw_rc, kDrawFlags);
+        }
+    } else {
+        SIZE suf_sz{};
+        if (!suffix_w.empty()) {
+            ::GetTextExtentPoint32W(dc, suffix_w.c_str(), static_cast<int>(suffix_w.size()),
+                                    &suf_sz);
+        }
+        const int avail_w = static_cast<int>(rc.right - rc.left);
+        const int reserve_suf_w =
+            (!suffix_w.empty() && avail_w > static_cast<int>(suf_sz.cx) + 16)
+                ? static_cast<int>(suf_sz.cx)
+                : 0;
+        const LONG body_right = rc.right - reserve_suf_w;
+
+        SIZE pri_sz{};
+        ::GetTextExtentPoint32W(dc, primary_w.c_str(), static_cast<int>(primary_w.size()), &pri_sz);
+        RECT pri_rc{rc.left, rc.top, body_right, rc.bottom};
+        ::DrawTextW(dc, primary_w.c_str(), static_cast<int>(primary_w.size()), &pri_rc, kDrawFlags);
+
+        LONG cursor_x = std::min<LONG>(body_right, rc.left + pri_sz.cx);
+        if (cursor_x < body_right) {
+            if (secondary_font != nullptr && secondary_font != primary_font) {
+                ::SelectObject(dc, secondary_font);
+            }
+            ::SetTextColor(dc, secondary_ink);
+            SIZE sec_sz{};
+            ::GetTextExtentPoint32W(dc, secondary_w.c_str(), static_cast<int>(secondary_w.size()),
+                                    &sec_sz);
+            RECT sec_rc{cursor_x, rc.top, body_right, rc.bottom};
+            ::DrawTextW(dc, secondary_w.c_str(), static_cast<int>(secondary_w.size()), &sec_rc,
+                        kDrawFlags);
+            cursor_x = std::min<LONG>(body_right, cursor_x + sec_sz.cx);
+            if (primary_font != nullptr && secondary_font != primary_font) {
+                ::SelectObject(dc, primary_font);
+            }
+            ::SetTextColor(dc, primary_ink);
+        }
+        if (!suffix_w.empty() && cursor_x < rc.right) {
+            RECT suf_rc{cursor_x, rc.top, rc.right, rc.bottom};
+            ::DrawTextW(dc, suffix_w.c_str(), static_cast<int>(suffix_w.size()), &suf_rc,
+                        kDrawFlags);
+        }
+    }
+
+    ::SetTextColor(dc, prev_color);
+    if (prev_font != nullptr) {
+        ::SelectObject(dc, prev_font);
     }
 }
 

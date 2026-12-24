@@ -166,7 +166,11 @@ void NotePaneView::bind_note(const core::NoteStore& store, core::NoteId note_id)
         view_scroll_y_dip_ = 0.0f;
         chapters_scroll_y_dip_ = 0.0f;
         invalidate_layout_cache();
-        edit_mode_ = should_default_to_edit_mode(rec->body);
+        edit_mode_ = (rec->lock_mode == core::NoteLockMode::Unlocked) &&
+                     should_default_to_edit_mode(rec->body);
+    } else if (rec->lock_mode != core::NoteLockMode::Unlocked && edit_mode_) {
+        edit_mode_ = false;
+        invalidate_layout_cache();
     }
 
     editor_host_.set_monospace(fmt == core::NoteFormat::PlainText);
@@ -198,10 +202,30 @@ void NotePaneView::on_note_store_event(const core::NoteStore& store, const core:
     editor_host_.set_monospace(fmt == core::NoteFormat::PlainText);
     (void)editor_host_.sync_from_store(*rec);
 
+    bool forced_view_mode = false;
+    if (ev.kind == core::NoteEventKind::NoteMetadataChanged &&
+        rec->lock_mode != core::NoteLockMode::Unlocked) {
+        if (pressed_button_ == PaneButton::ToggleMode) {
+            pressed_button_ = PaneButton::None;
+            if (parent_hwnd_ != nullptr && ::GetCapture() == parent_hwnd_) {
+                ::ReleaseCapture();
+            }
+        }
+        if (edit_mode_) {
+            edit_mode_ = false;
+            editor_host_.set_visible(false);
+            forced_view_mode = true;
+        }
+    }
+
     if (ev.kind == core::NoteEventKind::NoteContentChanged ||
         ev.kind == core::NoteEventKind::NoteMetadataChanged ||
         ev.kind == core::NoteEventKind::NoteReloaded) {
         invalidate_layout_cache();
+    }
+
+    if (forced_view_mode && callbacks_.on_layout_changed) {
+        callbacks_.on_layout_changed();
     }
 }
 
@@ -210,6 +234,9 @@ void NotePaneView::set_edit_mode(const core::NoteStore& store, bool edit_mode) {
     if (rec == nullptr) {
         edit_mode_ = false;
         editor_host_.set_visible(false);
+        return;
+    }
+    if (edit_mode && rec->lock_mode != core::NoteLockMode::Unlocked) {
         return;
     }
     if (edit_mode_ == edit_mode) {
@@ -325,42 +352,74 @@ HDWP NotePaneView::update_layout(const core::NoteStore& store,
     const int btn_pad = std::max(2, dip_to_px(3.0f, dpi_scale_));
     const int header_inner_h = static_cast<int>(header_px_.bottom - header_px_.top);
     const int icon_btn_w = std::max(16, dip_to_px(20.0f, dpi_scale_));
-    const int icon_btn_h =
-        std::max(14, std::min(header_inner_h - btn_pad * 2, dip_to_px(18.0f, dpi_scale_)));
+    const int icon_btn_h = std::min(
+        header_inner_h,
+        std::max(14, std::min(header_inner_h - btn_pad * 2, dip_to_px(18.0f, dpi_scale_))));
     const int btn_y = header_px_.top + (header_inner_h - icon_btn_h) / 2;
+    const bool has_header_height = (header_inner_h > 0 && icon_btn_h > 0);
 
-    if (static_cast<bool>(callbacks_.on_toggle_left_panel)) {
+    if (has_header_height && static_cast<bool>(callbacks_.on_toggle_left_panel) &&
+        header_px_.left + btn_pad + icon_btn_w <= header_px_.right) {
         btn_left_panel_px_ = RECT{
             header_px_.left + btn_pad,
             btn_y,
-            std::min<LONG>(header_px_.right, header_px_.left + btn_pad + icon_btn_w),
+            header_px_.left + btn_pad + icon_btn_w,
             btn_y + icon_btn_h,
         };
     } else {
         btn_left_panel_px_ = RECT{};
     }
 
-    int btn_right = header_px_.right - btn_pad;
+    const int min_right_x = !is_empty_rect(btn_left_panel_px_)
+                                ? static_cast<int>(btn_left_panel_px_.right) + btn_pad
+                                : static_cast<int>(header_px_.left) + btn_pad;
+    int btn_right = static_cast<int>(header_px_.right) - btn_pad;
     has_chapters_btn_ = (rec != nullptr && fmt == core::NoteFormat::Markdown);
-    if (has_chapters_btn_) {
-        btn_chapters_px_ = RECT{std::max<LONG>(header_px_.left, btn_right - icon_btn_w), btn_y,
-                                btn_right, btn_y + icon_btn_h};
-        btn_right = btn_chapters_px_.left - btn_pad;
+    if (has_header_height && has_chapters_btn_ && btn_right - icon_btn_w >= min_right_x) {
+        btn_chapters_px_ = RECT{btn_right - icon_btn_w, btn_y, btn_right, btn_y + icon_btn_h};
+        btn_right = static_cast<int>(btn_chapters_px_.left) - btn_pad;
     } else {
         btn_chapters_px_ = RECT{};
     }
 
-    btn_mode_px_ = RECT{std::max<LONG>(header_px_.left, btn_right - icon_btn_w), btn_y, btn_right,
-                        btn_y + icon_btn_h};
+    const bool is_locked = (rec != nullptr && rec->lock_mode != core::NoteLockMode::Unlocked);
+    if (has_header_height && rec != nullptr && !is_locked &&
+        btn_right - icon_btn_w >= min_right_x) {
+        btn_mode_px_ = RECT{btn_right - icon_btn_w, btn_y, btn_right, btn_y + icon_btn_h};
+    } else {
+        btn_mode_px_ = RECT{};
+    }
 
-    const int title_left = !is_empty_rect(btn_left_panel_px_)
-                               ? (btn_left_panel_px_.right + dip_to_px(6.0f, dpi_scale_))
-                               : (header_px_.left + dip_to_px(8.0f, dpi_scale_));
-    const int title_right = std::max<int>(
-        title_left,
-        static_cast<int>((rec != nullptr ? btn_mode_px_.left : header_px_.right) -
-                         dip_to_px(6.0f, dpi_scale_)));
-    header_title_px_ = RECT{title_left, header_px_.top, title_right, header_px_.bottom};
+    const int title_start_x = !is_empty_rect(btn_left_panel_px_)
+                                  ? (btn_left_panel_px_.right + dip_to_px(6.0f, dpi_scale_))
+                                  : (header_px_.left + dip_to_px(8.0f, dpi_scale_));
+    const int right_edge_x =
+        !is_empty_rect(btn_mode_px_)
+            ? static_cast<int>(btn_mode_px_.left)
+            : (!is_empty_rect(btn_chapters_px_) ? static_cast<int>(btn_chapters_px_.left)
+                                                : static_cast<int>(header_px_.right));
+    const int title_right =
+        std::max<int>(title_start_x, right_edge_x - dip_to_px(6.0f, dpi_scale_));
+
+    int title_left = title_start_x;
+    if (has_header_height && is_locked) {
+        const int lock_sz = std::max(10, dip_to_px(12.0f, dpi_scale_));
+        if (header_inner_h >= lock_sz && title_start_x + lock_sz <= title_right) {
+            const int lock_y = header_px_.top + (header_inner_h - lock_sz) / 2;
+            header_lock_px_ =
+                RECT{title_start_x, lock_y, title_start_x + lock_sz, lock_y + lock_sz};
+            title_left = std::min(
+                title_right,
+                static_cast<int>(header_lock_px_.right) + dip_to_px(4.0f, dpi_scale_));
+        } else {
+            header_lock_px_ = RECT{};
+        }
+    } else {
+        header_lock_px_ = RECT{};
+    }
+    header_title_px_ =
+        has_header_height ? RECT{title_left, header_px_.top, title_right, header_px_.bottom}
+                          : RECT{};
 
     // Optional banners directly under header.
     const int banner_h = dip_to_px(kBannerHeightDip, dpi_scale_);
@@ -697,34 +756,28 @@ void NotePaneView::paint_header(HDC dc,
                          pressed_button_ == PaneButton::ToggleLeftPanel || left_panel_visible_);
     }
 
-    std::wstring title_w = L"(No Note Selected)";
-    if (rec != nullptr) {
-        if (auto conv = platform::utf8_to_wide(rec->title); conv.has_value()) {
-            title_w = std::move(*conv);
-        } else {
-            title_w = L"Untitled";
-        }
-        if (rec->sync.dirty) {
-            title_w += L" *";
-        }
-        if (rec->sync.missing) {
-            title_w += L" [Missing]";
-        }
+    if (rec != nullptr && rec->lock_mode != core::NoteLockMode::Unlocked &&
+        !is_empty_rect(header_lock_px_)) {
+        const bool is_read_only = (rec->lock_mode == core::NoteLockMode::ReadOnly);
+        const ClassicIcon lock_icon =
+            is_read_only ? ClassicIcon::LockClosed : ClassicIcon::LockOpen;
+        const COLORREF lock_ink = is_read_only ? theme_->palette.lock_read_only_ink
+                                               : theme_->palette.lock_view_only_ink;
+        draw_pixel_icon(dc, header_lock_px_, lock_icon, lock_ink, dpi_scale_);
     }
 
     HGDIOBJ old_font = ::SelectObject(dc, font_ui_bold_.get());
     ::SetBkMode(dc, TRANSPARENT);
-    ::SetTextColor(dc, theme_->palette.text_primary);
-    RECT title_rc = header_title_px_;
-    if (title_rc.right > title_rc.left) {
-        ::DrawTextW(dc, title_w.c_str(), static_cast<int>(title_w.size()), &title_rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    }
+    draw_note_display_title(dc, header_title_px_, rec, font_ui_bold_.get(), font_ui_.get(),
+                            theme_->palette.text_primary, theme_->palette.text_muted,
+                            L"(No Note Selected)");
 
     if (rec != nullptr) {
-        draw_icon_button(dc, btn_mode_px_,
-                         edit_mode_ ? ClassicIcon::ViewPage : ClassicIcon::EditPencil,
-                         pressed_button_ == PaneButton::ToggleMode || edit_mode_);
+        if (!is_empty_rect(btn_mode_px_)) {
+            draw_icon_button(dc, btn_mode_px_,
+                             edit_mode_ ? ClassicIcon::ViewPage : ClassicIcon::EditPencil,
+                             pressed_button_ == PaneButton::ToggleMode || edit_mode_);
+        }
         if (has_chapters_btn_ && fmt == core::NoteFormat::Markdown) {
             draw_icon_button(dc, btn_chapters_px_, ClassicIcon::Chapters,
                              pressed_button_ == PaneButton::ToggleChapters || !chapters_collapsed_);
@@ -1019,12 +1072,15 @@ bool NotePaneView::handle_lbutton_down(const core::NoteStore& store, int x_px, i
         const float local_x_dip = static_cast<float>(x_px - view_area_px_.left) / dpi_scale_;
         const float local_y_dip = static_cast<float>(y_px - view_area_px_.top) / dpi_scale_;
 
-        if (auto mark_off = hit_test_checkbox(view_layout_, local_x_dip, local_y_dip, view_scroll_y_dip_);
-            mark_off.has_value()) {
-            if (callbacks_.on_toggle_checkbox) {
-                callbacks_.on_toggle_checkbox(rec->id, rec->content_revision, *mark_off);
+        if (rec->lock_mode != core::NoteLockMode::ReadOnly) {
+            if (auto mark_off =
+                    hit_test_checkbox(view_layout_, local_x_dip, local_y_dip, view_scroll_y_dip_);
+                mark_off.has_value()) {
+                if (callbacks_.on_toggle_checkbox) {
+                    callbacks_.on_toggle_checkbox(rec->id, rec->content_revision, *mark_off);
+                }
+                return true;
             }
-            return true;
         }
 
         if (auto href = hit_test_link(view_layout_, local_x_dip, local_y_dip, view_scroll_y_dip_);
@@ -1137,16 +1193,21 @@ bool NotePaneView::handle_mouse_wheel(const core::NoteStore& /*store*/,
     return false;
 }
 
-bool NotePaneView::wants_hand_cursor(const core::NoteStore& /*store*/,
+bool NotePaneView::wants_hand_cursor(const core::NoteStore& store,
                                      int x_px,
                                      int y_px) const noexcept {
     if (hit_chapter_index(x_px, y_px) >= 0) {
         return true;
     }
     if (!edit_mode_ && layout_valid_ && pt_in_rect(view_area_px_, x_px, y_px)) {
+        const core::NoteRecord* rec = store.find(note_id_);
+        const bool checkboxes_active =
+            (rec != nullptr && rec->lock_mode != core::NoteLockMode::ReadOnly);
         const float local_x_dip = static_cast<float>(x_px - view_area_px_.left) / dpi_scale_;
         const float local_y_dip = static_cast<float>(y_px - view_area_px_.top) / dpi_scale_;
-        if (hit_test_checkbox(view_layout_, local_x_dip, local_y_dip, view_scroll_y_dip_).has_value() ||
+        if ((checkboxes_active &&
+             hit_test_checkbox(view_layout_, local_x_dip, local_y_dip, view_scroll_y_dip_)
+                 .has_value()) ||
             hit_test_link(view_layout_, local_x_dip, local_y_dip, view_scroll_y_dip_).has_value()) {
             return true;
         }
@@ -1163,16 +1224,29 @@ std::optional<NotePaneTooltipHit> NotePaneView::hit_test_tooltip(const core::Not
     if (!is_empty_rect(btn_left_panel_px_) && pt_in_rect(btn_left_panel_px_, x_px, y_px)) {
         return NotePaneTooltipHit{100, btn_left_panel_px_, L"Toggle Left Panel (Ctrl+B)"};
     }
-    const bool on_mode = pt_in_rect(btn_mode_px_, x_px, y_px);
+    const bool on_lock = !is_empty_rect(header_lock_px_) && pt_in_rect(header_lock_px_, x_px, y_px);
+    const bool on_mode = !is_empty_rect(btn_mode_px_) && pt_in_rect(btn_mode_px_, x_px, y_px);
     const bool on_chapters = has_chapters_btn_ && pt_in_rect(btn_chapters_px_, x_px, y_px);
     const bool on_title = pt_in_rect(header_title_px_, x_px, y_px);
-    if (!on_mode && !on_chapters && !on_title) {
+    if (!on_lock && !on_mode && !on_chapters && !on_title) {
         return std::nullopt;
     }
 
     const core::NoteRecord* rec = store.find(note_id_);
     if (rec == nullptr) {
         return std::nullopt;
+    }
+    if (on_lock) {
+        if (rec->lock_mode == core::NoteLockMode::ViewOnly) {
+            return NotePaneTooltipHit{
+                104, header_lock_px_,
+                L"Locked to View Mode (editing disabled; checkboxes active)"};
+        }
+        if (rec->lock_mode == core::NoteLockMode::ReadOnly) {
+            return NotePaneTooltipHit{
+                105, header_lock_px_,
+                L"Locked to Read-Only (editing & checkboxes disabled)"};
+        }
     }
     if (on_mode) {
         return NotePaneTooltipHit{

@@ -29,7 +29,8 @@ std::wstring build_popout_caption(const core::NoteRecord* rec) {
         return L"Pin Notes";
     }
     std::wstring caption;
-    if (auto conv = platform::utf8_to_wide(rec->title); conv.has_value() && !conv->empty()) {
+    if (auto conv = platform::utf8_to_wide(core::format_note_full_display_title(*rec));
+        conv.has_value() && !conv->empty()) {
         caption = std::move(*conv);
     } else {
         caption = L"Pin Notes";

@@ -90,8 +90,10 @@ public:
     void cancel_temp_auto_save_timer() noexcept;
     bool is_temp_auto_save_timer_armed() const noexcept { return temp_auto_save_timer_armed_; }
 
-    // Inline Temporary Note rename control.
+    // Inline Temporary Note rename control & Opened Note Display Name / Lock Mode actions.
     void begin_inline_rename(core::NoteId note_id);
+    bool action_set_note_lock_mode(core::NoteId id, core::NoteLockMode target_mode);
+    void action_set_display_name(core::NoteId id);
 
     // Collapses or restores the Left Panel (Ctrl+B), committing inline rename and persisting state.
     void set_left_panel_collapsed(bool collapsed);
@@ -187,7 +189,11 @@ private:
 
     void show_file_menu();
     void show_note_context_menu(core::NoteId note_id, bool is_temp, int screen_x, int screen_y);
+    void launch_inline_edit(core::NoteId note_id,
+                            std::wstring_view initial_text,
+                            bool is_display_alias);
     void commit_inline_rename(bool apply);
+    void update_window_title() noexcept;
 
     void action_new_temporary_note();
     void action_open_file();
@@ -210,6 +216,8 @@ private:
     HWND rename_edit_ = nullptr;
     WNDPROC rename_orig_proc_ = nullptr;
     core::NoteId renaming_note_id_ = core::kInvalidNoteId;
+    bool renaming_display_alias_ = false;
+    std::wstring cached_caption_{L"Pin Notes"};
 
     HICON fallback_small_icon_ = nullptr;
     platform::UniqueHIcon titlebar_icon_{};

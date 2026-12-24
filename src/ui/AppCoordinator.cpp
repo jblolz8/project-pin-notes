@@ -279,6 +279,8 @@ void AppCoordinator::hydrate_session_notes(const core::SessionSnapshot& snapshot
         rec.id = entry.id;
         rec.kind = core::NoteKind::Opened;
         rec.display_path.assign(clean_display);
+        rec.display_alias = entry.display_alias;
+        rec.lock_mode = entry.lock_mode;
         rec.title = core::extract_filename_utf8(clean_display);
         if (rec.title.empty()) {
             rec.title.assign(clean_display);
@@ -418,7 +420,8 @@ core::SessionSnapshot AppCoordinator::build_session_snapshot() const {
         if (rec.kind == core::NoteKind::Temporary) {
             snap.temp_notes.push_back(rec);
         } else {
-            snap.opened_notes.push_back(core::OpenedNoteEntry{rec.id, rec.display_path});
+            snap.opened_notes.push_back(core::OpenedNoteEntry{
+                rec.id, rec.display_path, rec.display_alias, rec.lock_mode});
         }
     }
 
@@ -602,6 +605,44 @@ bool AppCoordinator::close_opened_note(core::NoteId id) {
     return true;
 }
 
+bool AppCoordinator::set_note_lock_mode(core::NoteId id, core::NoteLockMode mode) {
+    if (!core::is_valid_lock_mode(mode)) {
+        return false;
+    }
+    const core::NoteRecord* rec = store_.find(id);
+    if (rec == nullptr) {
+        return false;
+    }
+    const bool changed = (rec->lock_mode != mode);
+    if (rec->kind == core::NoteKind::Temporary && mode != core::NoteLockMode::Unlocked &&
+        pending_temp_saves_.find(id) != pending_temp_saves_.end()) {
+        (void)flush_pending_temp_saves();
+    }
+    if (!store_.set_lock_mode(id, mode)) {
+        return false;
+    }
+    if (changed) {
+        (void)save_session_manifest();
+    }
+    return true;
+}
+
+bool AppCoordinator::set_note_display_alias(core::NoteId id, std::string_view raw_alias) {
+    const core::NoteRecord* rec = store_.find(id);
+    if (rec == nullptr || rec->kind != core::NoteKind::Opened) {
+        return false;
+    }
+    const std::string prev_alias = rec->display_alias;
+    if (!store_.set_display_alias(id, raw_alias)) {
+        return false;
+    }
+    const core::NoteRecord* updated = store_.find(id);
+    if (updated != nullptr && updated->display_alias != prev_alias) {
+        (void)save_session_manifest();
+    }
+    return true;
+}
+
 std::uint64_t AppCoordinator::edit_note_body(core::NoteId id, std::string restored_utf8_body) {
     if (!store_.update_body(id, restored_utf8_body)) {
         return 0;
@@ -703,6 +744,9 @@ SaveNoteOutcome AppCoordinator::save_note(core::NoteId id) {
     if (rec->kind == core::NoteKind::Temporary) {
         return SaveNoteOutcome{SaveNoteStatus::NeedsSaveAs, "Temporary note requires Save As"};
     }
+    if (rec->lock_mode == core::NoteLockMode::ReadOnly) {
+        return SaveNoteOutcome{SaveNoteStatus::ReadOnly, "Note is locked to Read-Only"};
+    }
 
     const auto wide_path = platform::utf8_to_wide(rec->display_path);
     if (!wide_path.has_value() || wide_path->empty() || !parent_directory_exists(*wide_path)) {
@@ -753,6 +797,22 @@ SaveAsOutcome AppCoordinator::save_note_as(core::NoteId id, std::string_view des
     const auto wide_path = platform::utf8_to_wide(dest_abs_path_utf8);
     if (!wide_path.has_value() || wide_path->empty() || !parent_directory_exists(*wide_path)) {
         return SaveAsOutcome{false, {}, "Destination directory does not exist"};
+    }
+
+    // Refuse overwriting any Read-Only Opened Note (colliding peer or self-overwrite) BEFORE disk I/O.
+    const std::string pre_dest_key = resolve_canonical_key_for_path(dest_abs_path_utf8, *wide_path);
+    if (!pre_dest_key.empty()) {
+        if (const auto pre_collision = store_.preview_save_as_collision(id, pre_dest_key);
+            pre_collision.has_value()) {
+            const core::NoteRecord* colliding = store_.find(*pre_collision);
+            if (colliding != nullptr && colliding->lock_mode == core::NoteLockMode::ReadOnly) {
+                return SaveAsOutcome{false, {}, "Destination note is locked to Read-Only"};
+            }
+        }
+        if (rec->kind == core::NoteKind::Opened && rec->lock_mode == core::NoteLockMode::ReadOnly &&
+            pre_dest_key == rec->canonical_key) {
+            return SaveAsOutcome{false, {}, "Destination note is locked to Read-Only"};
+        }
     }
 
     const std::string wire_bytes = core::join_utf8_bom(rec->body, rec->has_utf8_bom);

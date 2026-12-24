@@ -44,6 +44,21 @@ constexpr UINT kCmdCtxSave = 2103;
 constexpr UINT kCmdCtxSaveAs = 2104;
 constexpr UINT kCmdCtxDelete = 2105;
 constexpr UINT kCmdCtxClose = 2106;
+constexpr UINT kCmdCtxSetDisplayName = 2107;
+constexpr UINT kCmdCtxLockViewOnly = 2108;
+constexpr UINT kCmdCtxLockReadOnly = 2109;
+
+std::wstring build_main_window_caption(const core::NoteRecord* active_rec) {
+    std::wstring caption = L"Pin Notes";
+    if (active_rec != nullptr) {
+        if (auto conv = platform::utf8_to_wide(core::format_note_full_display_title(*active_rec));
+            conv.has_value() && !conv->empty()) {
+            caption += L" \u2014 ";
+            caption += *conv;
+        }
+    }
+    return caption;
+}
 
 bool contains_px(const core::RectPx& r, int x, int y) noexcept {
     return r.width > 0 && r.height > 0 && x >= r.x && x < r.x + r.width &&
@@ -246,6 +261,7 @@ bool MainWindow::create(HINSTANCE instance,
         coordinator_.set_active_note_id(coordinator_.store().notes().front().id);
         note_pane_.bind_note(coordinator_.store(), coordinator_.active_note_id());
     }
+    update_window_title();
 
     layer_manager_.set_hwnd(hwnd_);
     if (coordinator_.tray_enabled()) {
@@ -589,6 +605,9 @@ void MainWindow::handle_store_event(const core::NoteEvent& ev) {
         info_tip_.hide();
         note_pane_.bind_note(coordinator_.store(), active);
     }
+    if (rebound || ev.kind != core::NoteEventKind::NoteContentChanged) {
+        update_window_title();
+    }
 
     if (hwnd_ != nullptr) {
         if (rebound || ev.kind != core::NoteEventKind::NoteContentChanged) {
@@ -608,9 +627,22 @@ void MainWindow::select_note(core::NoteId id) {
     info_tip_.hide();
     coordinator_.set_active_note_id(id);
     note_pane_.bind_note(coordinator_.store(), id);
+    update_window_title();
     if (hwnd_ != nullptr) {
         recompute_layout(true);
         ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::update_window_title() noexcept {
+    if (hwnd_ == nullptr || ::IsWindow(hwnd_) == FALSE) {
+        return;
+    }
+    std::wstring next_caption =
+        build_main_window_caption(coordinator_.store().find(coordinator_.active_note_id()));
+    if (next_caption != cached_caption_) {
+        cached_caption_ = std::move(next_caption);
+        ::SetWindowTextW(hwnd_, cached_caption_.c_str());
     }
 }
 
@@ -836,16 +868,6 @@ void MainWindow::paint_title_bar(HDC dc,
     ::SetBkMode(dc, TRANSPARENT);
     ::SetTextColor(dc, active_ ? pal.title_text : pal.title_inactive_text);
 
-    std::wstring caption = L"Pin Notes";
-    if (const core::NoteRecord* active_rec =
-            coordinator_.store().find(coordinator_.active_note_id());
-        active_rec != nullptr) {
-        if (auto conv = platform::utf8_to_wide(active_rec->title); conv.has_value()) {
-            caption += L" \u2014 ";
-            caption += *conv;
-        }
-    }
-
     RECT text_rc = title_rc;
     text_rc.left = icon_x + ((draw_icon != nullptr && icon_draw_px > 0)
                                  ? (icon_draw_px + dip_to_px(4.0f, scale))
@@ -856,7 +878,8 @@ void MainWindow::paint_title_bar(HDC dc,
             caption_buttons_[static_cast<std::size_t>(TitleButtonId::LayerNormal)].rect.x -
             dip_to_px(4.0f, scale)));
     if (text_rc.right > text_rc.left) {
-        ::DrawTextW(dc, caption.c_str(), static_cast<int>(caption.size()), &text_rc,
+        ::DrawTextW(dc, cached_caption_.c_str(), static_cast<int>(cached_caption_.size()),
+                    &text_rc,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
@@ -959,31 +982,37 @@ void MainWindow::paint_left_panel(HDC dc,
                 }
                 const RECT rrc{left_list_px_.left, ry, left_list_px_.right, ry + row_h};
                 const bool selected = (rec->id == coordinator_.active_note_id());
+                const COLORREF primary_ink = selected ? pal.selection_text : pal.text_primary;
+                const COLORREF secondary_ink = selected ? pal.selection_text : pal.text_muted;
                 if (selected) {
                     ::FillRect(dc, &rrc, brush_sel_bg_.get());
-                    ::SetTextColor(dc, pal.selection_text);
-                } else {
-                    ::SetTextColor(dc, pal.text_primary);
-                }
-
-                std::wstring label;
-                if (auto conv = platform::utf8_to_wide(rec->title); conv.has_value()) {
-                    label = std::move(*conv);
-                } else {
-                    label = L"Untitled";
-                }
-                if (rec->sync.dirty) {
-                    label += L" *";
-                }
-                if (rec->sync.missing) {
-                    label += L" [Missing]";
                 }
 
                 RECT trc = rrc;
                 trc.left += pad_x;
                 trc.right -= pad_x;
-                ::DrawTextW(dc, label.c_str(), static_cast<int>(label.size()), &trc,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                if (rec->lock_mode != core::NoteLockMode::Unlocked) {
+                    const int icon_sz = std::max(10, dip_to_px(10.0f, scale));
+                    const int icon_y = rrc.top + (row_h - icon_sz) / 2;
+                    const int icon_right = rrc.right - pad_x;
+                    const int icon_left = icon_right - icon_sz;
+                    if (icon_left > trc.left) {
+                        const RECT icon_rc{icon_left, icon_y, icon_right, icon_y + icon_sz};
+                        const bool is_read_only = (rec->lock_mode == core::NoteLockMode::ReadOnly);
+                        const ClassicIcon lock_icon =
+                            is_read_only ? ClassicIcon::LockClosed : ClassicIcon::LockOpen;
+                        const COLORREF lock_ink =
+                            selected ? pal.selection_text
+                                     : (is_read_only ? pal.lock_read_only_ink
+                                                     : pal.lock_view_only_ink);
+                        draw_pixel_icon(dc, icon_rc, lock_icon, lock_ink, scale);
+                        trc.right = std::max<LONG>(trc.left, icon_left - dip_to_px(4.0f, scale));
+                    }
+                }
+
+                draw_note_display_title(dc, trc, rec, font_ui_.get(), font_ui_.get(), primary_ink,
+                                        secondary_ink, L"Untitled");
             }
         };
 
@@ -1277,12 +1306,15 @@ void MainWindow::show_file_menu() {
         return;
     }
     const core::NoteId active_id = coordinator_.active_note_id();
-    const bool has_active = (coordinator_.store().find(active_id) != nullptr);
+    const core::NoteRecord* active_rec = coordinator_.store().find(active_id);
+    const bool has_active = (active_rec != nullptr);
+    const bool can_save_active =
+        has_active && (active_rec->lock_mode != core::NoteLockMode::ReadOnly);
     const bool startup_on = coordinator_.is_run_on_startup_enabled();
 
     ::AppendMenuW(menu.get(), MF_STRING, kCmdFileNewTemp, L"New Temporary Note\tCtrl+N");
     ::AppendMenuW(menu.get(), MF_STRING, kCmdFileOpen, L"Open...\tCtrl+O");
-    ::AppendMenuW(menu.get(), MF_STRING | (has_active ? 0u : MF_GRAYED), kCmdFileSave,
+    ::AppendMenuW(menu.get(), MF_STRING | (can_save_active ? 0u : MF_GRAYED), kCmdFileSave,
                   L"Save\tCtrl+S");
     ::AppendMenuW(menu.get(), MF_STRING | (has_active ? 0u : MF_GRAYED), kCmdFileSaveAs,
                   L"Save As...\tCtrl+Shift+S");
@@ -1322,10 +1354,77 @@ void MainWindow::show_file_menu() {
     }
 }
 
+bool MainWindow::action_set_note_lock_mode(core::NoteId id, core::NoteLockMode target_mode) {
+    if (!core::is_valid_lock_mode(target_mode)) {
+        return false;
+    }
+    commit_inline_rename(true);
+    const core::NoteRecord* rec = coordinator_.store().find(id);
+    if (rec == nullptr) {
+        return false;
+    }
+    if (rec->lock_mode == target_mode) {
+        return true;
+    }
+    if (rec->kind == core::NoteKind::Opened && rec->sync.dirty &&
+        target_mode != core::NoteLockMode::Unlocked) {
+        const int choice = prompt_save_discard_cancel(
+            L"Pin Notes \u2014 Unsaved Changes",
+            L"This note has unsaved changes that must be saved or discarded before locking.\n\n"
+            L"Yes = Save, No = Discard Changes, Cancel = Abort Lock");
+        if (choice == IDCANCEL) {
+            return false;
+        }
+        if (choice == IDYES) {
+            if (!action_save_note(id)) {
+                return false;
+            }
+        } else if (choice == IDNO) {
+            if (!coordinator_.reload_note_from_disk(id)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if (coordinator_.store().find(id) == nullptr) {
+            return false;
+        }
+    }
+    return coordinator_.set_note_lock_mode(id, target_mode);
+}
+
+void MainWindow::action_set_display_name(core::NoteId id) {
+    const core::NoteRecord* rec = coordinator_.store().find(id);
+    if (rec == nullptr || rec->kind != core::NoteKind::Opened) {
+        return;
+    }
+    std::wstring current_w;
+    if (auto conv = platform::utf8_to_wide(rec->display_alias); conv.has_value()) {
+        current_w = std::move(*conv);
+    }
+
+    if (dialog_hooks_.prompt_rename) {
+        if (auto next = dialog_hooks_.prompt_rename(hwnd_, current_w); next.has_value()) {
+            if (auto u8 = platform::wide_to_utf8(*next); u8.has_value()) {
+                (void)coordinator_.set_note_display_alias(id, *u8);
+            }
+        }
+        return;
+    }
+
+    launch_inline_edit(id, current_w, true);
+}
+
 void MainWindow::show_note_context_menu(core::NoteId note_id,
                                         bool is_temp,
                                         int screen_x,
                                         int screen_y) {
+    const core::NoteRecord* rec = coordinator_.store().find(note_id);
+    if (rec == nullptr) {
+        return;
+    }
+    const core::NoteLockMode lock_mode = rec->lock_mode;
+
     platform::UniqueHMenu menu(::CreatePopupMenu());
     if (!menu) {
         return;
@@ -1335,10 +1434,31 @@ void MainWindow::show_note_context_menu(core::NoteId note_id,
         ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxRename, L"Rename...");
         ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxSaveAs, L"Save As...");
         ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        ::AppendMenuW(
+            menu.get(),
+            MF_STRING | (lock_mode == core::NoteLockMode::ViewOnly ? MF_CHECKED : MF_UNCHECKED),
+            kCmdCtxLockViewOnly, L"Lock to View Mode");
+        ::AppendMenuW(
+            menu.get(),
+            MF_STRING | (lock_mode == core::NoteLockMode::ReadOnly ? MF_CHECKED : MF_UNCHECKED),
+            kCmdCtxLockReadOnly, L"Lock to Read-Only");
+        ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
         ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxDelete, L"Delete...");
     } else {
-        ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxSave, L"Save");
+        ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxSetDisplayName, L"Set Display Name...");
+        ::AppendMenuW(menu.get(),
+                      MF_STRING | (lock_mode == core::NoteLockMode::ReadOnly ? MF_GRAYED : 0u),
+                      kCmdCtxSave, L"Save");
         ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxSaveAs, L"Save As...");
+        ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        ::AppendMenuW(
+            menu.get(),
+            MF_STRING | (lock_mode == core::NoteLockMode::ViewOnly ? MF_CHECKED : MF_UNCHECKED),
+            kCmdCtxLockViewOnly, L"Lock to View Mode");
+        ::AppendMenuW(
+            menu.get(),
+            MF_STRING | (lock_mode == core::NoteLockMode::ReadOnly ? MF_CHECKED : MF_UNCHECKED),
+            kCmdCtxLockReadOnly, L"Lock to Read-Only");
         ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
         ::AppendMenuW(menu.get(), MF_STRING, kCmdCtxClose, L"Close Note");
     }
@@ -1354,12 +1474,37 @@ void MainWindow::show_note_context_menu(core::NoteId note_id,
         case kCmdCtxRename:
             begin_inline_rename(note_id);
             break;
+        case kCmdCtxSetDisplayName:
+            action_set_display_name(note_id);
+            break;
         case kCmdCtxSave:
             (void)action_save_note(note_id);
             break;
         case kCmdCtxSaveAs:
             (void)action_save_note_as(note_id);
             break;
+        case kCmdCtxLockViewOnly: {
+            const core::NoteRecord* cur = coordinator_.store().find(note_id);
+            if (cur != nullptr) {
+                const core::NoteLockMode target =
+                    (cur->lock_mode == core::NoteLockMode::ViewOnly)
+                        ? core::NoteLockMode::Unlocked
+                        : core::NoteLockMode::ViewOnly;
+                (void)action_set_note_lock_mode(note_id, target);
+            }
+            break;
+        }
+        case kCmdCtxLockReadOnly: {
+            const core::NoteRecord* cur = coordinator_.store().find(note_id);
+            if (cur != nullptr) {
+                const core::NoteLockMode target =
+                    (cur->lock_mode == core::NoteLockMode::ReadOnly)
+                        ? core::NoteLockMode::Unlocked
+                        : core::NoteLockMode::ReadOnly;
+                (void)action_set_note_lock_mode(note_id, target);
+            }
+            break;
+        }
         case kCmdCtxDelete:
             action_delete_temporary_note(note_id);
             break;
@@ -1421,7 +1566,16 @@ void MainWindow::begin_inline_rename(core::NoteId note_id) {
         return;
     }
 
+    launch_inline_edit(note_id, current_w, false);
+}
+
+void MainWindow::launch_inline_edit(core::NoteId note_id,
+                                    std::wstring_view initial_text,
+                                    bool is_display_alias) {
     commit_inline_rename(false);
+    if (!show_left_panel_ || is_empty_rect(left_list_px_)) {
+        return;
+    }
     RECT row_rc = left_list_px_;
     row_rc.bottom = std::min(row_rc.bottom, row_rc.top + 24);
     for (const ListRowHit& hit : list_row_hits_) {
@@ -1431,8 +1585,9 @@ void MainWindow::begin_inline_rename(core::NoteId note_id) {
         }
     }
 
+    std::wstring initial_w(initial_text);
     rename_edit_ = ::CreateWindowExW(
-        0, L"EDIT", current_w.c_str(),
+        0, L"EDIT", initial_w.c_str(),
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_LEFT | ES_AUTOHSCROLL,
         row_rc.left + 2, row_rc.top,
         std::max<int>(40, static_cast<int>(row_rc.right - row_rc.left) - 4),
@@ -1443,6 +1598,7 @@ void MainWindow::begin_inline_rename(core::NoteId note_id) {
         return;
     }
     renaming_note_id_ = note_id;
+    renaming_display_alias_ = is_display_alias;
     if (font_ui_) {
         ::SendMessageW(rename_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_.get()), TRUE);
     }
@@ -1457,12 +1613,15 @@ void MainWindow::begin_inline_rename(core::NoteId note_id) {
 void MainWindow::commit_inline_rename(bool apply) {
     if (rename_edit_ == nullptr) {
         renaming_note_id_ = core::kInvalidNoteId;
+        renaming_display_alias_ = false;
         return;
     }
     HWND edit = rename_edit_;
     const core::NoteId target_id = renaming_note_id_;
+    const bool is_alias = renaming_display_alias_;
     rename_edit_ = nullptr;
     renaming_note_id_ = core::kInvalidNoteId;
+    renaming_display_alias_ = false;
 
     std::wstring text;
     if (apply && target_id != core::kInvalidNoteId) {
@@ -1481,9 +1640,16 @@ void MainWindow::commit_inline_rename(bool apply) {
     ::SetWindowLongPtrW(edit, GWLP_USERDATA, 0);
     ::DestroyWindow(edit);
 
-    if (apply && !text.empty() && target_id != core::kInvalidNoteId) {
-        if (auto u8 = platform::wide_to_utf8(text); u8.has_value() && !core::is_blank_utf8(*u8)) {
-            (void)coordinator_.rename_temporary_note(target_id, *u8);
+    if (apply && target_id != core::kInvalidNoteId) {
+        if (is_alias) {
+            if (auto u8 = platform::wide_to_utf8(text); u8.has_value()) {
+                (void)coordinator_.set_note_display_alias(target_id, *u8);
+            }
+        } else if (!text.empty()) {
+            if (auto u8 = platform::wide_to_utf8(text);
+                u8.has_value() && !core::is_blank_utf8(*u8)) {
+                (void)coordinator_.rename_temporary_note(target_id, *u8);
+            }
         }
     }
 }

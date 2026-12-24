@@ -73,6 +73,8 @@ struct ThemePalette {
     COLORREF banner_error_bg = RGB(255, 232, 232);       // #FFE8E8 missing/error banner fill
     COLORREF banner_error_text = RGB(128, 0, 0);         // #800000 missing/error banner text
     COLORREF checkbox_check = RGB(0, 0, 128);            // #000080 task checkbox mark
+    COLORREF lock_view_only_ink = RGB(10, 36, 106);      // #0A246A open padlock (View-Only)
+    COLORREF lock_read_only_ink = RGB(128, 0, 0);        // #800000 closed padlock (Read-Only)
 };
 
 struct TypographyMetrics {
@@ -228,5 +230,16 @@ void fill_horizontal_gradient(HDC dc,
                               const RECT& rc,
                               COLORREF left_color,
                               COLORREF right_color) noexcept;
+
+// Draws a note's formatted display title (primary + optional muted secondary + Dirty/Missing
+// suffixes) into `rc` via core::format_note_display_title, preserving DC font and text color.
+void draw_note_display_title(HDC dc,
+                             const RECT& rc,
+                             const core::NoteRecord* rec,
+                             HFONT primary_font,
+                             HFONT secondary_font,
+                             COLORREF primary_ink,
+                             COLORREF secondary_ink,
+                             std::wstring_view empty_fallback = L"(No Note Selected)") noexcept;
 
 }  // namespace pin_notes::ui

@@ -58,6 +58,7 @@ struct OpenFileOutcome {
 enum class SaveNoteStatus {
     Saved,
     NeedsSaveAs,
+    ReadOnly,
     InvalidNote,
     WriteFailed,
 };
@@ -129,6 +130,8 @@ public:
     OpenFileOutcome open_file_from_path(std::string_view abs_path_utf8);
     OpenFileOutcome open_file_from_wide_path(std::wstring_view abs_path_wide);
     bool close_opened_note(core::NoteId id);
+    bool set_note_lock_mode(core::NoteId id, core::NoteLockMode mode);
+    bool set_note_display_alias(core::NoteId id, std::string_view raw_alias);
 
     std::uint64_t edit_note_body(core::NoteId id, std::string restored_utf8_body);
     bool flush_pending_temp_saves();

@@ -24,6 +24,10 @@ _Avoid_: Modified File, Conflicted Tab
 An Opened Note whose backing file has been deleted or moved on disk while tracked in Pin Notes, keeping its last-loaded in-memory buffer readable and flagged as missing.
 _Avoid_: Broken File, Orphaned Tab
 
+**Display Name**:
+An optional user-defined label attached to an Opened Note inside Pin Notes (`Display Name (filename.ext)` in note lists, headers, and window captions) that is searchable and persisted in the session manifest without ever renaming or modifying the underlying file on disk.
+_Avoid_: Alias Filename, Virtual Rename, Custom Path
+
 ## Windows & Layout
 
 **Main Window**:
@@ -62,6 +66,14 @@ _Avoid_: Preview Mode, Read Mode
 **Edit Mode**:
 The plain-text editing mode in the Middle Panel where the user directly edits the raw Markdown or `.txt` source.
 _Avoid_: Source Mode, Write Mode
+
+**Lock to View Mode**:
+A per-note protection state (`NoteLockMode::ViewOnly`) that forces the note into View Mode, hides the Edit toggle, and blocks `Ctrl+E` across all windows while keeping Markdown task checkboxes (`- [ ]` / `- [x]`) interactive per ADR-0003.
+_Avoid_: Soft Lock, Preview Lock
+
+**Lock to Read-Only**:
+A per-note protection state (`NoteLockMode::ReadOnly`) that forces the note into View Mode, disables both editing and task checkbox toggling (guaranteeing zero disk writes while keeping hyperlinks clickable), and refuses `Save As...` overwrites targeting that locked Opened Note.
+_Avoid_: Hard Lock, Immutable File, Frozen Note
 
 **Tray-Resident State**:
 The background running state entered when the Main Window is closed to the Windows System Tray, keeping the process alive (and all open Pop-Out Note Windows running independently) until explicitly exited from the tray menu.

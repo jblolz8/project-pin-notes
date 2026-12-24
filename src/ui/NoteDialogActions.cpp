@@ -74,6 +74,9 @@ bool execute_save_note_action(HWND hwnd,
     if (res.status == SaveNoteStatus::Saved) {
         return true;
     }
+    if (res.status == SaveNoteStatus::ReadOnly) {
+        return false;
+    }
     if (res.status == SaveNoteStatus::NeedsSaveAs) {
         return execute_save_note_as_action(hwnd, coordinator, note_id, callbacks);
     }
@@ -133,15 +136,20 @@ bool execute_save_note_as_action(HWND hwnd,
 
     if (const auto collision = coordinator.preview_save_as_collision(note_id, *dest_utf8);
         collision.has_value()) {
-        if (!confirm_yes_no_dialog(
-                hwnd, L"Pin Notes — Replace Tracked Note",
-                L"That destination file is already open in Pin Notes. Overwrite and merge onto it?",
-                callbacks.prompt_confirm_yes_no)) {
-            return false;
-        }
-        if (hwnd == nullptr || ::IsWindow(hwnd) == FALSE ||
-            coordinator.store().find(note_id) == nullptr) {
-            return false;
+        const core::NoteRecord* colliding = coordinator.store().find(*collision);
+        const bool colliding_read_only =
+            (colliding != nullptr && colliding->lock_mode == core::NoteLockMode::ReadOnly);
+        if (!colliding_read_only) {
+            if (!confirm_yes_no_dialog(
+                    hwnd, L"Pin Notes — Replace Tracked Note",
+                    L"That destination file is already open in Pin Notes. Overwrite and merge onto it?",
+                    callbacks.prompt_confirm_yes_no)) {
+                return false;
+            }
+            if (hwnd == nullptr || ::IsWindow(hwnd) == FALSE ||
+                coordinator.store().find(note_id) == nullptr) {
+                return false;
+            }
         }
     }
 

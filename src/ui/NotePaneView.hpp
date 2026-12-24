@@ -142,6 +142,7 @@ public:
     const RECT& left_panel_button_rect_px() const noexcept { return btn_left_panel_px_; }
     const RECT& mode_button_rect_px() const noexcept { return btn_mode_px_; }
     const RECT& chapters_button_rect_px() const noexcept { return btn_chapters_px_; }
+    const RECT& lock_badge_rect_px() const noexcept { return header_lock_px_; }
 
 private:
     enum class PaneButton {
@@ -211,6 +212,7 @@ private:
     RECT chapters_panel_px_{};
     bool show_chapters_panel_ = false;
     RECT header_px_{};
+    RECT header_lock_px_{};
     RECT header_title_px_{};
     RECT btn_left_panel_px_{};
     RECT btn_mode_px_{};
