@@ -41,6 +41,31 @@ std::optional<bool> parse_bool_strict(std::string_view sv) noexcept {
     return std::nullopt;
 }
 
+std::string_view lock_mode_to_string(NoteLockMode mode) noexcept {
+    switch (mode) {
+        case NoteLockMode::Unlocked:
+            return "unlocked";
+        case NoteLockMode::ViewOnly:
+            return "view_only";
+        case NoteLockMode::ReadOnly:
+            return "read_only";
+    }
+    return "unlocked";
+}
+
+std::optional<NoteLockMode> parse_lock_mode(std::string_view sv) noexcept {
+    if (sv == "unlocked") {
+        return NoteLockMode::Unlocked;
+    }
+    if (sv == "view_only") {
+        return NoteLockMode::ViewOnly;
+    }
+    if (sv == "read_only") {
+        return NoteLockMode::ReadOnly;
+    }
+    return std::nullopt;
+}
+
 std::string_view layer_mode_to_string(LayerMode mode) noexcept {
     switch (mode) {
         case LayerMode::Normal:
@@ -286,6 +311,22 @@ std::vector<NoteId> resolve_ordered_ids(bool has_explicit_order,
     return resolved;
 }
 
+struct TempBuilder {
+    bool seen_title = false;
+    bool seen_lock_mode = false;
+    std::string title;
+    NoteLockMode lock_mode = NoteLockMode::Unlocked;
+};
+
+struct OpenedBuilder {
+    bool seen_path = false;
+    bool seen_alias = false;
+    bool seen_lock_mode = false;
+    std::string path;
+    std::string alias;
+    NoteLockMode lock_mode = NoteLockMode::Unlocked;
+};
+
 struct PopOutBuilder {
     PopOutWindowState state{};
     bool seen_layer = false;
@@ -354,6 +395,10 @@ std::string serialize_manifest(const SessionSnapshot& snapshot) {
     out.append(snapshot.main_window.chapters_collapsed ? "true" : "false");
     out.push_back('\n');
 
+    out.append("main.left_panel_collapsed=");
+    out.append(snapshot.main_window.left_panel_collapsed ? "true" : "false");
+    out.push_back('\n');
+
     std::vector<NoteId> temp_ids;
     temp_ids.reserve(snapshot.temp_notes.size());
     for (const auto& note : snapshot.temp_notes) {
@@ -361,11 +406,19 @@ std::string serialize_manifest(const SessionSnapshot& snapshot) {
     }
     append_id_order_line(out, "temp.order", temp_ids);
     for (const auto& note : snapshot.temp_notes) {
+        const std::string id_str = std::to_string(note.id);
         out.append("temp.");
-        out.append(std::to_string(note.id));
+        out.append(id_str);
         out.append(".title=");
         out.append(escape_manifest_value(note.title));
         out.push_back('\n');
+        if (note.lock_mode == NoteLockMode::ViewOnly || note.lock_mode == NoteLockMode::ReadOnly) {
+            out.append("temp.");
+            out.append(id_str);
+            out.append(".lock_mode=");
+            out.append(lock_mode_to_string(note.lock_mode));
+            out.push_back('\n');
+        }
     }
 
     std::vector<NoteId> opened_ids;
@@ -375,11 +428,28 @@ std::string serialize_manifest(const SessionSnapshot& snapshot) {
     }
     append_id_order_line(out, "opened.order", opened_ids);
     for (const auto& entry : snapshot.opened_notes) {
+        const std::string id_str = std::to_string(entry.id);
         out.append("opened.");
-        out.append(std::to_string(entry.id));
+        out.append(id_str);
         out.append(".path=");
         out.append(escape_manifest_value(entry.display_path));
         out.push_back('\n');
+        if (const auto normalized_alias = normalize_display_alias(entry.display_alias);
+            normalized_alias.has_value() && !normalized_alias->empty()) {
+            out.append("opened.");
+            out.append(id_str);
+            out.append(".alias=");
+            out.append(escape_manifest_value(*normalized_alias));
+            out.push_back('\n');
+        }
+        if (entry.lock_mode == NoteLockMode::ViewOnly ||
+            entry.lock_mode == NoteLockMode::ReadOnly) {
+            out.append("opened.");
+            out.append(id_str);
+            out.append(".lock_mode=");
+            out.append(lock_mode_to_string(entry.lock_mode));
+            out.push_back('\n');
+        }
     }
 
     std::vector<NoteId> popout_ids;
@@ -480,6 +550,7 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
     bool seen_main_layer = false;
     bool seen_main_bounds = false;
     bool seen_main_collapsed = false;
+    bool seen_main_left_panel_collapsed = false;
     bool seen_temp_order = false;
     bool seen_opened_order = false;
     bool seen_popout_order = false;
@@ -488,10 +559,10 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
     std::vector<NoteId> opened_order;
     std::vector<NoteId> popout_order;
 
-    std::unordered_map<NoteId, std::string> temp_titles;
+    std::unordered_map<NoteId, TempBuilder> temp_builders;
     std::vector<NoteId> temp_appearance;
 
-    std::unordered_map<NoteId, std::string> opened_paths;
+    std::unordered_map<NoteId, OpenedBuilder> opened_builders;
     std::vector<NoteId> opened_appearance;
 
     std::unordered_map<NoteId, PopOutBuilder> popout_builders;
@@ -618,6 +689,24 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
             return;
         }
 
+        if (key == "main.left_panel_collapsed") {
+            if (seen_main_left_panel_collapsed) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": duplicate main.left_panel_collapsed ignored");
+                return;
+            }
+            seen_main_left_panel_collapsed = true;
+            const auto parsed = parse_bool_strict(val);
+            if (!parsed.has_value()) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": invalid main.left_panel_collapsed \"" +
+                                          std::string(val) + "\"");
+                return;
+            }
+            result.snapshot.main_window.left_panel_collapsed = *parsed;
+            return;
+        }
+
         if (key == "temp.order") {
             if (seen_temp_order) {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
@@ -654,7 +743,13 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
         if (key.starts_with("temp.")) {
             const std::string_view rest = key.substr(5);
             const std::size_t dot = rest.find('.');
-            if (dot == std::string_view::npos || rest.substr(dot + 1) != "title") {
+            if (dot == std::string_view::npos) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": unknown temp key \"" + std::string(key) + "\"");
+                return;
+            }
+            const std::string_view field = rest.substr(dot + 1);
+            if (field != "title" && field != "lock_mode") {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
                                           ": unknown temp key \"" + std::string(key) + "\"");
                 return;
@@ -665,27 +760,61 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
                                           ": invalid temp note id in \"" + std::string(key) + "\"");
                 return;
             }
-            if (temp_titles.find(*id) != temp_titles.end()) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate temp note id " + std::to_string(*id));
+
+            if (field == "title") {
+                const auto existing = temp_builders.find(*id);
+                if (existing != temp_builders.end() && existing->second.seen_title) {
+                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                              ": duplicate temp note id " + std::to_string(*id));
+                    return;
+                }
+                const auto unescaped = unescape_manifest_value(val);
+                if (!unescaped.has_value()) {
+                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                              ": malformed escape sequence in \"" +
+                                              std::string(key) + "\"");
+                    return;
+                }
+                auto [it, inserted] = temp_builders.try_emplace(*id);
+                if (inserted) {
+                    temp_appearance.push_back(*id);
+                }
+                it->second.seen_title = true;
+                it->second.title = std::move(*unescaped);
                 return;
             }
-            const auto unescaped = unescape_manifest_value(val);
-            if (!unescaped.has_value()) {
+
+            auto [it, inserted] = temp_builders.try_emplace(*id);
+            if (inserted) {
+                temp_appearance.push_back(*id);
+            }
+            if (it->second.seen_lock_mode) {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": malformed escape sequence in \"" + std::string(key) +
-                                          "\"");
+                                          ": duplicate temp lock_mode for note id " +
+                                          std::to_string(*id));
                 return;
             }
-            temp_titles.emplace(*id, std::move(*unescaped));
-            temp_appearance.push_back(*id);
+            it->second.seen_lock_mode = true;
+            const auto parsed = parse_lock_mode(val);
+            if (!parsed.has_value()) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": invalid temp lock_mode \"" + std::string(val) + "\"");
+                return;
+            }
+            it->second.lock_mode = *parsed;
             return;
         }
 
         if (key.starts_with("opened.")) {
             const std::string_view rest = key.substr(7);
             const std::size_t dot = rest.find('.');
-            if (dot == std::string_view::npos || rest.substr(dot + 1) != "path") {
+            if (dot == std::string_view::npos) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": unknown opened key \"" + std::string(key) + "\"");
+                return;
+            }
+            const std::string_view field = rest.substr(dot + 1);
+            if (field != "path" && field != "alias" && field != "lock_mode") {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
                                           ": unknown opened key \"" + std::string(key) + "\"");
                 return;
@@ -697,20 +826,77 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
                                           "\"");
                 return;
             }
-            if (opened_paths.find(*id) != opened_paths.end()) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate opened note id " + std::to_string(*id));
+
+            if (field == "path") {
+                const auto existing = opened_builders.find(*id);
+                if (existing != opened_builders.end() && existing->second.seen_path) {
+                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                              ": duplicate opened note id " + std::to_string(*id));
+                    return;
+                }
+                const auto unescaped = unescape_manifest_value(val);
+                if (!unescaped.has_value()) {
+                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                              ": malformed escape sequence in \"" +
+                                              std::string(key) + "\"");
+                    return;
+                }
+                auto [it, inserted] = opened_builders.try_emplace(*id);
+                if (inserted) {
+                    opened_appearance.push_back(*id);
+                }
+                it->second.seen_path = true;
+                it->second.path = std::move(*unescaped);
                 return;
             }
-            const auto unescaped = unescape_manifest_value(val);
-            if (!unescaped.has_value()) {
+
+            auto [it, inserted] = opened_builders.try_emplace(*id);
+            if (inserted) {
+                opened_appearance.push_back(*id);
+            }
+            if (field == "alias") {
+                if (it->second.seen_alias) {
+                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                              ": duplicate opened alias for note id " +
+                                              std::to_string(*id));
+                    return;
+                }
+                it->second.seen_alias = true;
+                const auto unescaped = unescape_manifest_value(val);
+                if (!unescaped.has_value()) {
+                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                              ": malformed escape sequence in \"" +
+                                              std::string(key) + "\"");
+                    return;
+                }
+                const auto normalized = normalize_display_alias(*unescaped);
+                if (!normalized.has_value()) {
+                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                              ": invalid opened alias for note id " +
+                                              std::to_string(*id));
+                    return;
+                }
+                if (!normalized->empty()) {
+                    it->second.alias = std::string(*normalized);
+                }
+                return;
+            }
+
+            if (it->second.seen_lock_mode) {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": malformed escape sequence in \"" + std::string(key) +
+                                          ": duplicate opened lock_mode for note id " +
+                                          std::to_string(*id));
+                return;
+            }
+            it->second.seen_lock_mode = true;
+            const auto parsed = parse_lock_mode(val);
+            if (!parsed.has_value()) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": invalid opened lock_mode \"" + std::string(val) +
                                           "\"");
                 return;
             }
-            opened_paths.emplace(*id, std::move(*unescaped));
-            opened_appearance.push_back(*id);
+            it->second.lock_mode = *parsed;
             return;
         }
 
@@ -799,18 +985,54 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
                                   std::string(key) + "\"");
     });
 
+    // Drop incomplete temp/opened builders missing their required .title / .path.
+    std::vector<NoteId> valid_temp_appearance;
+    valid_temp_appearance.reserve(temp_appearance.size());
+    for (NoteId id : temp_appearance) {
+        const auto it = temp_builders.find(id);
+        if (it == temp_builders.end()) {
+            continue;
+        }
+        if (!it->second.seen_title) {
+            result.warnings.push_back("Dropping incomplete temp note id " + std::to_string(id) +
+                                      " missing required title");
+            temp_builders.erase(it);
+            continue;
+        }
+        valid_temp_appearance.push_back(id);
+    }
+
+    std::vector<NoteId> valid_opened_appearance;
+    valid_opened_appearance.reserve(opened_appearance.size());
+    for (NoteId id : opened_appearance) {
+        const auto it = opened_builders.find(id);
+        if (it == opened_builders.end()) {
+            continue;
+        }
+        if (!it->second.seen_path) {
+            result.warnings.push_back("Dropping incomplete opened note id " + std::to_string(id) +
+                                      " missing required path");
+            opened_builders.erase(it);
+            continue;
+        }
+        valid_opened_appearance.push_back(id);
+    }
+
     // Assemble ordered Temporary Notes, Opened Notes, and Pop-Outs with integrity checks.
     std::unordered_set<NoteId> valid_note_ids;
     NoteId max_note_id = 0;
 
     const std::vector<NoteId> ordered_temp_ids = resolve_ordered_ids(
-        seen_temp_order, temp_order, temp_appearance, temp_titles, "temp", result.warnings);
+        seen_temp_order, temp_order, valid_temp_appearance, temp_builders, "temp",
+        result.warnings);
     result.snapshot.temp_notes.reserve(ordered_temp_ids.size());
     for (NoteId id : ordered_temp_ids) {
+        TempBuilder& builder = temp_builders[id];
         NoteRecord rec;
         rec.id = id;
         rec.kind = NoteKind::Temporary;
-        rec.title = std::move(temp_titles[id]);
+        rec.title = std::move(builder.title);
+        rec.lock_mode = builder.lock_mode;
         result.snapshot.temp_notes.push_back(std::move(rec));
         valid_note_ids.insert(id);
         if (id > max_note_id) {
@@ -819,7 +1041,7 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
     }
 
     const std::vector<NoteId> ordered_opened_ids = resolve_ordered_ids(
-        seen_opened_order, opened_order, opened_appearance, opened_paths, "opened",
+        seen_opened_order, opened_order, valid_opened_appearance, opened_builders, "opened",
         result.warnings);
     std::unordered_set<std::string> seen_canonical_paths;
     result.snapshot.opened_notes.reserve(ordered_opened_ids.size());
@@ -829,7 +1051,8 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
                                       " collides with temporary note id; skipping");
             continue;
         }
-        std::string& raw_path = opened_paths[id];
+        OpenedBuilder& builder = opened_builders[id];
+        std::string& raw_path = builder.path;
         const std::string_view cleaned_path = strip_leading_utf8_boms(raw_path);
         if (is_blank_utf8(cleaned_path)) {
             result.warnings.push_back("Opened note id " + std::to_string(id) +
@@ -851,7 +1074,8 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
         std::string display_path = (cleaned_path.size() == raw_path.size())
                                        ? std::move(raw_path)
                                        : std::string(cleaned_path);
-        result.snapshot.opened_notes.push_back(OpenedNoteEntry{id, std::move(display_path)});
+        result.snapshot.opened_notes.push_back(OpenedNoteEntry{
+            id, std::move(display_path), std::move(builder.alias), builder.lock_mode});
         valid_note_ids.insert(id);
         if (id > max_note_id) {
             max_note_id = id;
@@ -962,6 +1186,11 @@ SessionSaveResult save_session(const SessionIO& io, const SessionSnapshot& snaps
                                      "Invalid UTF-8 body in temporary note " +
                                          std::to_string(note.id)};
         }
+        if (!is_valid_lock_mode(note.lock_mode)) {
+            return SessionSaveResult{false, SessionSaveError::InvalidArgument,
+                                     "Invalid lock_mode in temporary note " +
+                                         std::to_string(note.id)};
+        }
     }
 
     for (const auto& entry : snapshot.opened_notes) {
@@ -976,6 +1205,21 @@ SessionSaveResult save_session(const SessionIO& io, const SessionSnapshot& snaps
         if (!is_valid_utf8(entry.display_path)) {
             return SessionSaveResult{false, SessionSaveError::InvalidUtf8,
                                      "Invalid UTF-8 path in opened note " +
+                                         std::to_string(entry.id)};
+        }
+        if (!normalize_display_alias(entry.display_alias).has_value()) {
+            if (!is_valid_utf8(entry.display_alias)) {
+                return SessionSaveResult{false, SessionSaveError::InvalidUtf8,
+                                         "Invalid UTF-8 display_alias in opened note " +
+                                             std::to_string(entry.id)};
+            }
+            return SessionSaveResult{false, SessionSaveError::InvalidArgument,
+                                     "Control character in display_alias in opened note " +
+                                         std::to_string(entry.id)};
+        }
+        if (!is_valid_lock_mode(entry.lock_mode)) {
+            return SessionSaveResult{false, SessionSaveError::InvalidArgument,
+                                     "Invalid lock_mode in opened note " +
                                          std::to_string(entry.id)};
         }
     }

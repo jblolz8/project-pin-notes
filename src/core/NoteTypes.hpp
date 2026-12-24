@@ -19,6 +19,21 @@ enum class NoteFormat {
     PlainText,
 };
 
+// Per-note edit protection (enforced in NoteStore):
+// - Unlocked: all edits permitted.
+// - ViewOnly: update_body rejected; Markdown toggle_checkbox permitted (ADR-0003).
+// - ReadOnly: both update_body and toggle_checkbox rejected.
+enum class NoteLockMode : std::uint8_t {
+    Unlocked = 0,
+    ViewOnly = 1,
+    ReadOnly = 2,
+};
+
+constexpr bool is_valid_lock_mode(NoteLockMode mode) noexcept {
+    return mode == NoteLockMode::Unlocked || mode == NoteLockMode::ViewOnly ||
+           mode == NoteLockMode::ReadOnly;
+}
+
 enum class ChaptersVisibility {
     Expanded,
     Collapsed,
@@ -60,11 +75,19 @@ struct NoteRecord {
     LineEnding line_ending = LineEnding::Crlf;
     SyncFlags sync{};
     std::uint64_t content_revision = 0;
+    NoteLockMode lock_mode = NoteLockMode::Unlocked;
+    // Invariant: Opened notes only; normalized BOM/space-trimmed valid UTF-8 with zero ASCII
+    // control bytes (via normalize_display_alias). Always empty on Temporary notes.
+    std::string display_alias{};
 };
 
 struct OpenedNoteEntry {
     NoteId id = kInvalidNoteId;
-    std::string display_path;
+    std::string display_path{};
+    std::string display_alias{};
+    NoteLockMode lock_mode = NoteLockMode::Unlocked;
+
+    bool operator==(const OpenedNoteEntry&) const = default;
 };
 
 struct WindowBounds {
@@ -81,6 +104,7 @@ struct MainWindowState {
     LayerMode layer = LayerMode::Normal;
     WindowBounds bounds{};
     bool chapters_collapsed = false;
+    bool left_panel_collapsed = false;
 
     constexpr bool operator==(const MainWindowState&) const noexcept = default;
 };

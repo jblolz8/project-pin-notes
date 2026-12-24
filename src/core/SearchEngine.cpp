@@ -1,5 +1,7 @@
 #include "core/SearchEngine.hpp"
 
+#include "core/TextUtils.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <span>
@@ -11,31 +13,6 @@
 namespace pin_notes::core {
 
 namespace {
-
-constexpr char ascii_tolower(char c) noexcept {
-    if (c >= 'A' && c <= 'Z') {
-        return static_cast<char>(c - 'A' + 'a');
-    }
-    return c;
-}
-
-std::size_t whitespace_length_at(std::string_view text, std::size_t pos) noexcept {
-    const auto b0 = static_cast<unsigned char>(text[pos]);
-    if (b0 == ' ' || b0 == '\t' || b0 == '\r' || b0 == '\n' || b0 == '\f' || b0 == '\v') {
-        return 1;
-    }
-    // UTF-8 NBSP (U+00A0 = C2 A0)
-    if (b0 == 0xC2 && pos + 1 < text.size() && static_cast<unsigned char>(text[pos + 1]) == 0xA0) {
-        return 2;
-    }
-    // UTF-8 Ideographic Space (U+3000 = E3 80 80)
-    if (b0 == 0xE3 && pos + 2 < text.size() &&
-        static_cast<unsigned char>(text[pos + 1]) == 0x80 &&
-        static_cast<unsigned char>(text[pos + 2]) == 0x80) {
-        return 3;
-    }
-    return 0;
-}
 
 std::vector<std::size_t> build_kmp_lps(std::string_view pattern) {
     const std::size_t m = pattern.size();
@@ -118,13 +95,13 @@ std::vector<QueryToken> tokenize_query(std::string_view query) {
     const std::size_t n = query.size();
     std::size_t pos = 0;
     while (pos < n) {
-        const std::size_t ws = whitespace_length_at(query, pos);
+        const std::size_t ws = whitespace_prefix_len_utf8(query, pos);
         if (ws > 0) {
             pos += ws;
             continue;
         }
         const std::size_t start = pos;
-        while (pos < n && whitespace_length_at(query, pos) == 0) {
+        while (pos < n && whitespace_prefix_len_utf8(query, pos) == 0) {
             ++pos;
         }
         std::string folded;
@@ -182,7 +159,9 @@ std::vector<NoteId> search_notes(std::span<const NoteRecord> notes, std::string_
         std::size_t title_hits = 0;
         bool matched_all = true;
         for (const QueryToken& tok : tokens) {
-            if (contains_ascii_icase(note.title, tok)) {
+            if (contains_ascii_icase(note.title, tok) ||
+                (note.kind == NoteKind::Opened &&
+                 contains_ascii_icase(note.display_alias, tok))) {
                 ++title_hits;
             } else if (!contains_ascii_icase(note.body, tok)) {
                 matched_all = false;

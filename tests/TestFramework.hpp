@@ -23,6 +23,7 @@ struct TestCase {
     std::string suite;
     std::string name;
     std::function<void(TestContext&)> fn;
+    std::string skip_reason{};
 };
 
 inline std::vector<TestCase>& registry() {
@@ -31,8 +32,12 @@ inline std::vector<TestCase>& registry() {
 }
 
 struct TestRegistrar {
-    TestRegistrar(std::string_view suite, std::string_view name, std::function<void(TestContext&)> fn) {
-        registry().push_back(TestCase{std::string(suite), std::string(name), std::move(fn)});
+    TestRegistrar(std::string_view suite,
+                  std::string_view name,
+                  std::function<void(TestContext&)> fn,
+                  std::string_view skip_reason = {}) {
+        registry().push_back(TestCase{std::string(suite), std::string(name), std::move(fn),
+                                      std::string(skip_reason)});
     }
 };
 
@@ -64,6 +69,12 @@ inline void record_failure(TestContext& ctx, const char* file, int line, std::st
     static void PIN_TEST_CONCAT(pin_test_fn_, __LINE__)(::pin_notes::test::TestContext& _ctx);    \
     static const ::pin_notes::test::TestRegistrar PIN_TEST_CONCAT(pin_test_reg_, __LINE__)(       \
         #suite_name, #test_name, &PIN_TEST_CONCAT(pin_test_fn_, __LINE__));                       \
+    static void PIN_TEST_CONCAT(pin_test_fn_, __LINE__)(::pin_notes::test::TestContext& _ctx)
+
+#define TEST_SKIPPED(suite_name, test_name, skip_reason)                                          \
+    static void PIN_TEST_CONCAT(pin_test_fn_, __LINE__)(::pin_notes::test::TestContext& _ctx);    \
+    static const ::pin_notes::test::TestRegistrar PIN_TEST_CONCAT(pin_test_reg_, __LINE__)(       \
+        #suite_name, #test_name, &PIN_TEST_CONCAT(pin_test_fn_, __LINE__), (skip_reason));        \
     static void PIN_TEST_CONCAT(pin_test_fn_, __LINE__)(::pin_notes::test::TestContext& _ctx)
 
 #define CHECK(expr)                                                                               \

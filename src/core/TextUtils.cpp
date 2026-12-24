@@ -13,15 +13,45 @@ constexpr unsigned char kBom0 = 0xEF;
 constexpr unsigned char kBom1 = 0xBB;
 constexpr unsigned char kBom2 = 0xBF;
 
-char ascii_tolower(char c) noexcept {
-    if (c >= 'A' && c <= 'Z') {
-        return static_cast<char>(c - 'A' + 'a');
-    }
-    return c;
-}
-
 bool is_ascii_alpha(char c) noexcept {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+bool contains_ascii_control_char(std::string_view text) noexcept {
+    for (char c : text) {
+        const auto b = static_cast<unsigned char>(c);
+        if (b < 0x20 || b == 0x7F) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string_view trim_ascii_spaces(std::string_view text) noexcept {
+    while (!text.empty() && text.front() == ' ') {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && text.back() == ' ') {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+bool is_blank_or_bom_utf8(std::string_view text) noexcept {
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const std::size_t ws = whitespace_prefix_len_utf8(text, i);
+        if (ws > 0) {
+            i += ws;
+            continue;
+        }
+        if (split_utf8_bom(text.substr(i)).has_bom) {
+            i += 3;
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -180,29 +210,58 @@ std::string restore_from_cr(std::string_view cr_text, LineEnding target) {
     return out;
 }
 
+std::size_t whitespace_prefix_len_utf8(std::string_view text, std::size_t pos) noexcept {
+    if (pos >= text.size()) {
+        return 0;
+    }
+    const auto b0 = static_cast<unsigned char>(text[pos]);
+    if (b0 == ' ' || b0 == '\t' || b0 == '\r' || b0 == '\n' || b0 == '\f' || b0 == '\v') {
+        return 1;
+    }
+    // UTF-8 NBSP (U+00A0 = C2 A0)
+    if (b0 == 0xC2 && pos + 1 < text.size() && static_cast<unsigned char>(text[pos + 1]) == 0xA0) {
+        return 2;
+    }
+    // UTF-8 Ideographic Space (U+3000 = E3 80 80)
+    if (b0 == 0xE3 && pos + 2 < text.size() && static_cast<unsigned char>(text[pos + 1]) == 0x80 &&
+        static_cast<unsigned char>(text[pos + 2]) == 0x80) {
+        return 3;
+    }
+    return 0;
+}
+
 bool is_blank_utf8(std::string_view bom_free_body) noexcept {
-    const std::size_t n = bom_free_body.size();
     std::size_t i = 0;
-    while (i < n) {
-        const auto b0 = static_cast<unsigned char>(bom_free_body[i]);
-        if (b0 == ' ' || b0 == '\t' || b0 == '\r' || b0 == '\n' || b0 == '\f' || b0 == '\v') {
-            ++i;
-            continue;
+    while (i < bom_free_body.size()) {
+        const std::size_t ws = whitespace_prefix_len_utf8(bom_free_body, i);
+        if (ws == 0) {
+            return false;
         }
-        // UTF-8 NBSP (U+00A0 = C2 A0)
-        if (b0 == 0xC2 && i + 1 < n && static_cast<unsigned char>(bom_free_body[i + 1]) == 0xA0) {
-            i += 2;
-            continue;
-        }
-        // UTF-8 Ideographic Space (U+3000 = E3 80 80)
-        if (b0 == 0xE3 && i + 2 < n && static_cast<unsigned char>(bom_free_body[i + 1]) == 0x80 &&
-            static_cast<unsigned char>(bom_free_body[i + 2]) == 0x80) {
-            i += 3;
-            continue;
-        }
-        return false;
+        i += ws;
     }
     return true;
+}
+
+std::optional<std::string_view> normalize_display_alias(std::string_view raw_alias) noexcept {
+    if (!is_valid_utf8(raw_alias) || contains_ascii_control_char(raw_alias)) {
+        return std::nullopt;
+    }
+    std::string_view trimmed = raw_alias;
+    while (true) {
+        const std::size_t before_size = trimmed.size();
+        trimmed = trim_ascii_spaces(trimmed);
+        const BomSplitResult split = split_utf8_bom(trimmed);
+        if (split.has_bom) {
+            trimmed = split.body;
+        }
+        if (trimmed.size() == before_size) {
+            break;
+        }
+    }
+    if (is_blank_or_bom_utf8(trimmed)) {
+        return std::string_view{};
+    }
+    return trimmed;
 }
 
 NoteFormat detect_note_format(NoteKind kind, std::string_view title_or_path) noexcept {

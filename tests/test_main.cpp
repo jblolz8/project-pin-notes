@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
 
     std::size_t matched = 0;
     std::size_t passed = 0;
+    std::size_t skipped = 0;
     std::size_t failed = 0;
 
     for (const auto& tc : pin_notes::test::registry()) {
@@ -28,6 +29,11 @@ int main(int argc, char** argv) {
         }
 
         ++matched;
+        if (!tc.skip_reason.empty()) {
+            ++skipped;
+            std::cout << "[SKIP] " << full_name << " (" << tc.skip_reason << ")\n";
+            continue;
+        }
         pin_notes::test::TestContext ctx;
         try {
             tc.fn(ctx);
@@ -54,7 +60,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "Ran " << matched << " test(s): " << passed << " passed, " << failed
-              << " failed.\n";
+    if (skipped > 0) {
+        std::cout << "Ran " << matched << " test(s): " << passed << " passed, " << skipped
+                  << " skipped, " << failed << " failed.\n";
+    } else {
+        std::cout << "Ran " << matched << " test(s): " << passed << " passed, " << failed
+                  << " failed.\n";
+    }
     return failed == 0 ? 0 : 1;
 }

@@ -9,13 +9,6 @@ namespace pin_notes::core {
 
 namespace {
 
-char ascii_tolower(char c) noexcept {
-    if (c >= 'A' && c <= 'Z') {
-        return static_cast<char>(c - 'A' + 'a');
-    }
-    return c;
-}
-
 bool equals_ascii_icase(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) {
         return false;
@@ -94,6 +87,26 @@ std::string resolve_canonical_key(std::string_view display_path, std::string_vie
 
 }  // namespace
 
+NoteDisplayTitle format_note_display_title(const NoteRecord& note) {
+    if (note.kind == NoteKind::Opened && !note.display_alias.empty()) {
+        return NoteDisplayTitle{note.display_alias, "(" + note.title + ")"};
+    }
+    return NoteDisplayTitle{note.title, {}};
+}
+
+std::string format_note_full_display_title(const NoteRecord& note) {
+    NoteDisplayTitle parts = format_note_display_title(note);
+    if (parts.secondary.empty()) {
+        return parts.primary;
+    }
+    std::string out;
+    out.reserve(parts.primary.size() + 1 + parts.secondary.size());
+    out.append(parts.primary);
+    out.push_back(' ');
+    out.append(parts.secondary);
+    return out;
+}
+
 NoteId NoteStore::create_first_launch_default() {
     return create_temporary_note();
 }
@@ -120,6 +133,9 @@ void NoteStore::restore_session(NoteId snapshot_next_note_id,
             rec.body = std::string(bom.body);
         }
         rec.line_ending = detect_line_ending(rec.body);
+        if (!is_valid_lock_mode(rec.lock_mode)) {
+            rec.lock_mode = NoteLockMode::Unlocked;
+        }
 
         if (rec.kind == NoteKind::Opened) {
             if (!is_valid_utf8(rec.display_path) || !is_valid_utf8(rec.canonical_key)) {
@@ -146,9 +162,18 @@ void NoteStore::restore_session(NoteId snapshot_next_note_id,
             } else if (clean_title.size() != rec.title.size()) {
                 rec.title = std::string(clean_title);
             }
+            if (!rec.display_alias.empty()) {
+                const auto normalized = normalize_display_alias(rec.display_alias);
+                if (!normalized.has_value() || normalized->empty()) {
+                    rec.display_alias.clear();
+                } else if (normalized->size() != rec.display_alias.size()) {
+                    rec.display_alias = std::string(*normalized);
+                }
+            }
         } else {
             rec.display_path.clear();
             rec.canonical_key.clear();
+            rec.display_alias.clear();
             rec.sync = SyncFlags{};
             const std::string_view clean_title = split_utf8_bom(rec.title).body;
             if (is_blank_utf8(clean_title)) {
@@ -288,9 +313,44 @@ bool NoteStore::close_opened_note(NoteId id) {
     return true;
 }
 
+bool NoteStore::set_lock_mode(NoteId id, NoteLockMode mode) {
+    if (!is_valid_lock_mode(mode)) {
+        return false;
+    }
+    NoteRecord* rec = find_mutable(id);
+    if (rec == nullptr) {
+        return false;
+    }
+    if (rec->lock_mode == mode) {
+        return true;
+    }
+    rec->lock_mode = mode;
+    emit(NoteEvent{NoteEventKind::NoteMetadataChanged, id});
+    return true;
+}
+
+bool NoteStore::set_display_alias(NoteId id, std::string_view raw_alias) {
+    NoteRecord* rec = find_mutable(id);
+    if (rec == nullptr || rec->kind != NoteKind::Opened) {
+        return false;
+    }
+    const auto normalized = normalize_display_alias(raw_alias);
+    if (!normalized.has_value()) {
+        return false;
+    }
+    if (rec->display_alias == *normalized) {
+        return true;
+    }
+    std::string next_alias(*normalized);
+    rec->display_alias = std::move(next_alias);
+    emit(NoteEvent{NoteEventKind::NoteMetadataChanged, id});
+    return true;
+}
+
 bool NoteStore::update_body(NoteId id, std::string_view new_bom_free_utf8) {
     NoteRecord* rec = find_mutable(id);
-    if (rec == nullptr || !is_valid_utf8(new_bom_free_utf8)) {
+    if (rec == nullptr || rec->lock_mode != NoteLockMode::Unlocked ||
+        !is_valid_utf8(new_bom_free_utf8)) {
         return false;
     }
 
@@ -438,6 +498,9 @@ SaveAsCommitResult NoteStore::commit_save_as(NoteId source_id,
     source->title = std::move(new_title);
     source->display_path = std::move(display_copy);
     source->canonical_key = std::move(resolved_key);
+    if (was_temporary) {
+        source->display_alias.clear();
+    }
     source->sync = SyncFlags{};
 
     if (evicted_id != kInvalidNoteId) {
@@ -460,7 +523,7 @@ CheckboxToggleResult NoteStore::toggle_checkbox(NoteId id,
                                                 std::uint64_t expected_revision,
                                                 std::size_t mark_offset) {
     NoteRecord* rec = find_mutable(id);
-    if (rec == nullptr) {
+    if (rec == nullptr || rec->lock_mode == NoteLockMode::ReadOnly) {
         return CheckboxToggleResult{false, CheckboxWriteAction::None};
     }
     if (record_effective_format(*rec) == NoteFormat::PlainText) {

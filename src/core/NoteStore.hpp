@@ -56,6 +56,19 @@ struct CheckboxToggleResult {
     CheckboxWriteAction action = CheckboxWriteAction::None;
 };
 
+struct NoteDisplayTitle {
+    std::string primary;
+    std::string secondary;
+
+    bool operator==(const NoteDisplayTitle&) const = default;
+};
+
+// Formats display title parts while preserving NoteRecord::title as the real filename.
+NoteDisplayTitle format_note_display_title(const NoteRecord& note);
+
+// Formats full display title ("<alias> (<title>)" for aliased Opened notes, else "<title>").
+std::string format_note_full_display_title(const NoteRecord& note);
+
 class NoteStore {
 public:
     NoteStore() = default;
@@ -80,6 +93,11 @@ public:
                              std::string_view canonical_key,
                              std::string_view raw_utf8_bytes);
     bool close_opened_note(NoteId id);
+    // Sets per-note edit protection (valid for both Temporary and Opened notes).
+    bool set_lock_mode(NoteId id, NoteLockMode mode);
+    // Sets or clears optional display alias (Opened notes only; rejects invalid UTF-8/control chars).
+    bool set_display_alias(NoteId id, std::string_view raw_alias);
+    // Replaces note body when lock_mode == NoteLockMode::Unlocked (rejected under ViewOnly/ReadOnly).
     // Validates UTF-8 and strips any leading UTF-8 BOM while preserving has_utf8_bom.
     bool update_body(NoteId id, std::string_view new_bom_free_utf8);
     bool mark_saved(NoteId id);
@@ -96,7 +114,8 @@ public:
                                       std::string_view display_path,
                                       std::string_view canonical_key);
 
-    // View Mode Checkbox Toggling
+    // View Mode Checkbox Toggling (ADR-0003: permitted on Markdown notes under Unlocked/ViewOnly,
+    // rejected under ReadOnly or PlainText).
     CheckboxToggleResult toggle_checkbox(NoteId id,
                                          std::uint64_t expected_revision,
                                          std::size_t mark_offset);
