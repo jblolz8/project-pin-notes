@@ -603,6 +603,21 @@ void MainWindow::select_note(core::NoteId id) {
     }
 }
 
+void MainWindow::schedule_temp_auto_save_timer() noexcept {
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+        if (::SetTimer(hwnd_, kTempAutoSaveTimerId, kTempAutoSaveDebounceMs, nullptr) != 0) {
+            temp_auto_save_timer_armed_ = true;
+        }
+    }
+}
+
+void MainWindow::cancel_temp_auto_save_timer() noexcept {
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+        ::KillTimer(hwnd_, kTempAutoSaveTimerId);
+    }
+    temp_auto_save_timer_armed_ = false;
+}
+
 void MainWindow::restore_or_focus() {
     if (hwnd_ == nullptr || ::IsWindow(hwnd_) == FALSE) {
         return;
@@ -1289,6 +1304,13 @@ LRESULT CALLBACK MainWindow::rename_edit_subclass_proc(HWND hwnd,
                 return 0;
             }
         }
+        if (msg == WM_MOUSEWHEEL) {
+            HWND parent = self->hwnd_;
+            if (parent != nullptr && ::IsWindow(parent) != FALSE) {
+                return ::SendMessageW(parent, msg, wparam, lparam);
+            }
+            return 0;
+        }
         if (self->rename_orig_proc_ != nullptr) {
             return ::CallWindowProcW(self->rename_orig_proc_, hwnd, msg, wparam, lparam);
         }
@@ -1574,6 +1596,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     (void)coordinator_.tray_controller().on_taskbar_created();
                 }
                 if (coordinator_.tray_controller().is_active()) {
+                    (void)coordinator_.flush_pending_temp_saves();
                     layer_manager_.set_visible(false);
                     ::ShowWindow(hwnd, SW_HIDE);
                     return 0;
@@ -1584,7 +1607,25 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             ::DestroyWindow(hwnd);
             return 0;
 
+        case WM_ENDSESSION:
+            if (wparam != FALSE) {
+                (void)coordinator_.flush_pending_temp_saves();
+            }
+            return 0;
+
         case WM_TIMER:
+            if (wparam == kTempAutoSaveTimerId) {
+                ::KillTimer(hwnd, kTempAutoSaveTimerId);
+                temp_auto_save_timer_armed_ = false;
+                const bool ok = coordinator_.flush_pending_temp_saves();
+                if (!ok && coordinator_.has_pending_temp_saves()) {
+                    if (::SetTimer(hwnd, kTempAutoSaveTimerId, kTempAutoSaveRetryMs, nullptr) !=
+                        0) {
+                        temp_auto_save_timer_armed_ = true;
+                    }
+                }
+                return 0;
+            }
             if (wparam == kFileWatcherDebounceTimerId || wparam == kFileWatcherRetryTimerId) {
                 ::KillTimer(hwnd, wparam);
                 const WatcherProcessResult res =
@@ -1718,6 +1759,9 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
 
         case WM_ACTIVATE:
             active_ = (LOWORD(wparam) != WA_INACTIVE);
+            if (!active_) {
+                (void)coordinator_.flush_pending_temp_saves();
+            }
             ::InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
@@ -1837,6 +1881,9 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             ::ScreenToClient(hwnd, &pt);
             const int delta = GET_WHEEL_DELTA_WPARAM(wparam);
             if (pt_in_rect(left_list_px_, pt.x, pt.y)) {
+                if (renaming_note_id_ != core::kInvalidNoteId || rename_edit_ != nullptr) {
+                    commit_inline_rename(true);
+                }
                 const float scale = get_window_dpi_scale(hwnd);
                 const int step = dip_to_px(36.0f, scale);
                 left_scroll_y_px_ -= (delta / WHEEL_DELTA) * step;
@@ -1877,6 +1924,8 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             coordinator_.unregister_main_window(this);
             ::KillTimer(hwnd, kFileWatcherDebounceTimerId);
             ::KillTimer(hwnd, kFileWatcherRetryTimerId);
+            ::KillTimer(hwnd, kTempAutoSaveTimerId);
+            temp_auto_save_timer_armed_ = false;
             if (store_sub_id_ != core::kInvalidSubscriptionId) {
                 coordinator_.store().unsubscribe(store_sub_id_);
                 store_sub_id_ = core::kInvalidSubscriptionId;

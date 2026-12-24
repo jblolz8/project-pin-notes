@@ -38,6 +38,9 @@ std::optional<std::wstring> pick_save_file_dialog(
     std::wstring_view suggested_name,
     const std::function<std::optional<std::wstring>(HWND, std::wstring_view)>* hook = nullptr);
 
+std::wstring format_save_error_message(std::wstring_view base_message,
+                                       std::string_view error_utf8);
+
 bool execute_save_note_action(HWND hwnd,
                               AppCoordinator& coordinator,
                               core::NoteId note_id,

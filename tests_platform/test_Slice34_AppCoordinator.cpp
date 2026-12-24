@@ -209,11 +209,17 @@ TEST(Slice34_Coordinator, TempNoteLifecyclePersistsFilesAndManifest) {
 
     const std::uint64_t rev = coord.edit_note_body(id, "# Hello\r\nWorld");
     CHECK(rev > 0);
+    CHECK(coord.has_pending_temp_saves());
+    const std::wstring temp_file =
+        appdata + L"\\temp\\" + std::to_wstring(id) + L".md";
+    const auto disk_before_flush = read_file_bytes(temp_file);
+    REQUIRE(disk_before_flush.has_value());
+    CHECK_EQ(*disk_before_flush, std::string(""));
+    CHECK(coord.flush_pending_temp_saves());
+    CHECK(!coord.has_pending_temp_saves());
     CHECK(coord.rename_temporary_note(id, "My Scratch.md"));
 
     // Verify temp/<id>.md and session.ini exist and round-trip cleanly.
-    const std::wstring temp_file =
-        appdata + L"\\temp\\" + std::to_wstring(id) + L".md";
     const auto disk_temp = read_file_bytes(temp_file);
     REQUIRE(disk_temp.has_value());
     CHECK_EQ(*disk_temp, std::string("# Hello\r\nWorld"));

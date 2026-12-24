@@ -60,7 +60,7 @@ project-pin-notes/
 ### 3.2 Desktop-Pinned Layering (`Win+D` Survival)
 - To stay behind normal windows, hide from the taskbar/`Alt+Tab`, **and** survive `Win+D` while remaining clickable and editable:
   1. `WindowLayerManager` locates the Windows desktop shell window owning `SHELLDLL_DefView` (`Progman` on Windows 11 24H2+, or the sibling `WorkerW` on earlier builds).
-  2. In **Desktop-Pinned** mode, the window sets that desktop window as its **owner** (`GWLP_HWNDPARENT`—*not* `SetParent`, which breaks focus/DPI), applies `WS_EX_TOOLWINDOW`, and enforces `HWND_BOTTOM` inside `WM_WINDOWPOSCHANGING`.
+  2. In **Desktop-Pinned** mode, the window sets that desktop window as its **owner** (`GWLP_HWNDPARENT`—*not* `SetParent`, which breaks focus/DPI), applies `WS_EX_TOOLWINDOW`, and preserves `SWP_NOZORDER` moves while vetoing raise attempts via `SWP_NOZORDER | SWP_NOOWNERZORDER` inside `WM_WINDOWPOSCHANGING` (using live `ITaskbarList::DeleteTab`/`AddTab` + `WS_EX_TOOLWINDOW` without `SW_HIDE`).
   3. Switching from **Desktop-Pinned** to **Normal** or **Always on Top** clears the desktop owner, **clears `WS_EX_TOOLWINDOW`** (restoring normal taskbar and `Alt+Tab` presence), and applies `HWND_NOTOPMOST` or `HWND_TOPMOST` respectively.
 
 ### 3.3 External File Sync, Persistence & Checkbox Write-Back Mechanics

@@ -728,6 +728,12 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
     }
 
     switch (msg) {
+        case WM_ENDSESSION:
+            if (wparam != FALSE) {
+                (void)coordinator_.flush_pending_temp_saves();
+            }
+            return 0;
+
         case WM_CLOSE:
             // Close destroys ONLY this Pop-Out window (never deletes note or closes MainWindow).
             ::DestroyWindow(hwnd);
@@ -823,6 +829,9 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
 
         case WM_ACTIVATE:
             active_ = (LOWORD(wparam) != WA_INACTIVE);
+            if (!active_) {
+                (void)coordinator_.flush_pending_temp_saves();
+            }
             ::InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 

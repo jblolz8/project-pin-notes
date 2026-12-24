@@ -203,10 +203,26 @@ void AppCoordinator::ensure_valid_active_note() noexcept {
     }
 }
 
+void AppCoordinator::schedule_temp_auto_save_timer() noexcept {
+    MainWindow* active_mw = main_window_ ? main_window_.get() : registered_main_window_;
+    if (active_mw != nullptr) {
+        active_mw->schedule_temp_auto_save_timer();
+    }
+}
+
+void AppCoordinator::cancel_temp_auto_save_timer() noexcept {
+    MainWindow* active_mw = main_window_ ? main_window_.get() : registered_main_window_;
+    if (active_mw != nullptr) {
+        active_mw->cancel_temp_auto_save_timer();
+    }
+}
+
 void AppCoordinator::hydrate_session_notes(const core::SessionSnapshot& snapshot,
                                            std::vector<std::string>* warnings_out,
                                            bool persist_default_note) {
     close_all_popouts();
+    pending_temp_saves_.clear();
+    cancel_temp_auto_save_timer();
     popouts_cached_for_quit_ = false;
     quit_manifest_saved_ = false;
     cached_popout_states_.clear();
@@ -348,6 +364,9 @@ void AppCoordinator::hydrate_session_notes(const core::SessionSnapshot& snapshot
 
 core::SessionLoadResult AppCoordinator::load_and_hydrate_session(
     std::vector<std::string>* warnings_out) {
+    pending_manifest_backup_ = false;
+    pending_manifest_backup_bytes_.reset();
+
     if (!has_valid_session_io(services_.session_io)) {
         core::SessionLoadResult res{};
         res.status = core::SessionLoadStatus::IoError;
@@ -373,6 +392,12 @@ core::SessionLoadResult AppCoordinator::load_and_hydrate_session(
         (void)save_session_manifest();
     } else {
         // UnsupportedVersion / Corrupt / IoError: do NOT clobber existing session.ini or temp/1.md.
+        if (res.status == core::SessionLoadStatus::Corrupt ||
+            res.status == core::SessionLoadStatus::UnsupportedVersion) {
+            pending_manifest_backup_bytes_ =
+                services_.session_io.read_bytes(core::kSessionManifestRelPath);
+            pending_manifest_backup_ = pending_manifest_backup_bytes_.has_value();
+        }
         core::SessionSnapshot empty_snap{};
         hydrate_session_notes(empty_snap, warnings_out, false);
     }
@@ -423,8 +448,23 @@ core::SessionSaveResult AppCoordinator::save_session_manifest() {
         return core::SessionSaveResult{false, core::SessionSaveError::MissingCallback,
                                        "SessionIO unavailable"};
     }
+    if (pending_manifest_backup_) {
+        if (pending_manifest_backup_bytes_.has_value()) {
+            if (!services_.session_io.write_atomic(kSessionManifestBackupRelPath,
+                                                   *pending_manifest_backup_bytes_)) {
+                return core::SessionSaveResult{false, core::SessionSaveError::IoFailed,
+                                               "Failed to back up session manifest"};
+            }
+        }
+        pending_manifest_backup_ = false;
+        pending_manifest_backup_bytes_.reset();
+    }
     const core::SessionSaveResult res =
         core::save_session(services_.session_io, build_session_snapshot());
+    if (res.ok) {
+        pending_temp_saves_.clear();
+        cancel_temp_auto_save_timer();
+    }
     if (popouts_cached_for_quit_ && res.ok) {
         quit_manifest_saved_ = true;
     }
@@ -441,7 +481,9 @@ core::NoteId AppCoordinator::create_temporary_note() {
         rec != nullptr && has_valid_session_io(services_.session_io)) {
         (void)core::save_temp_note(services_.session_io, *rec);
     }
-    (void)save_session_manifest();
+    if (!save_session_manifest().ok) {
+        (void)flush_pending_temp_saves();
+    }
     return id;
 }
 
@@ -464,13 +506,19 @@ bool AppCoordinator::delete_temporary_note(core::NoteId id) {
             active_note_id_ = prev_active;
             return false;
         }
+        pending_temp_saves_.erase(id);
+        if (pending_temp_saves_.empty()) {
+            cancel_temp_auto_save_timer();
+        }
         if (has_valid_session_io(services_.session_io)) {
             (void)core::delete_temp_note_file(services_.session_io, id);
         }
         (void)close_popout_for_note(id);
     }
     ensure_valid_active_note();
-    (void)save_session_manifest();
+    if (!save_session_manifest().ok) {
+        (void)flush_pending_temp_saves();
+    }
     return true;
 }
 
@@ -521,12 +569,15 @@ OpenFileOutcome AppCoordinator::open_file_from_path(std::string_view abs_path_ut
                                "NoteStore rejected opened file"};
     }
 
-    active_note_id_ = open_res.note_id;
     if (!open_res.already_open) {
+        active_note_id_ = open_res.note_id;
         sync_file_watcher();
-        (void)save_session_manifest();
+        if (!save_session_manifest().ok) {
+            (void)flush_pending_temp_saves();
+        }
         return OpenFileOutcome{OpenFileStatus::Ok, open_res.note_id, {}};
     }
+    set_active_note_id(open_res.note_id);
     return OpenFileOutcome{OpenFileStatus::AlreadyOpen, open_res.note_id, {}};
 }
 
@@ -545,7 +596,9 @@ bool AppCoordinator::close_opened_note(core::NoteId id) {
     }
     ensure_valid_active_note();
     sync_file_watcher();
-    (void)save_session_manifest();
+    if (!save_session_manifest().ok) {
+        (void)flush_pending_temp_saves();
+    }
     return true;
 }
 
@@ -557,10 +610,46 @@ std::uint64_t AppCoordinator::edit_note_body(core::NoteId id, std::string restor
     if (rec == nullptr) {
         return 0;
     }
-    if (rec->kind == core::NoteKind::Temporary && has_valid_session_io(services_.session_io)) {
-        (void)core::save_temp_note(services_.session_io, *rec);
+    if (rec->kind == core::NoteKind::Temporary) {
+        pending_temp_saves_.insert(id);
+        schedule_temp_auto_save_timer();
     }
     return rec->content_revision;
+}
+
+bool AppCoordinator::flush_pending_temp_saves() {
+    if (pending_temp_saves_.empty()) {
+        cancel_temp_auto_save_timer();
+        return true;
+    }
+
+    std::vector<core::NoteId> ids(pending_temp_saves_.begin(), pending_temp_saves_.end());
+    std::sort(ids.begin(), ids.end());
+
+    const bool has_io = has_valid_session_io(services_.session_io);
+    bool all_ok = true;
+    for (core::NoteId id : ids) {
+        const core::NoteRecord* rec = store_.find(id);
+        if (rec == nullptr || rec->kind != core::NoteKind::Temporary) {
+            pending_temp_saves_.erase(id);
+            continue;
+        }
+        if (!has_io) {
+            all_ok = false;
+            continue;
+        }
+        const core::SessionSaveResult res = core::save_temp_note(services_.session_io, *rec);
+        if (res.ok) {
+            pending_temp_saves_.erase(id);
+        } else {
+            all_ok = false;
+        }
+    }
+
+    if (pending_temp_saves_.empty()) {
+        cancel_temp_auto_save_timer();
+    }
+    return all_ok;
 }
 
 core::CheckboxToggleResult AppCoordinator::toggle_checkbox(core::NoteId id,
@@ -577,8 +666,15 @@ core::CheckboxToggleResult AppCoordinator::toggle_checkbox(core::NoteId id,
     }
 
     if (res.action == core::CheckboxWriteAction::PersistTempNote) {
-        if (has_valid_session_io(services_.session_io)) {
-            (void)core::save_temp_note(services_.session_io, *rec);
+        if (has_valid_session_io(services_.session_io) &&
+            core::save_temp_note(services_.session_io, *rec).ok) {
+            pending_temp_saves_.erase(id);
+            if (pending_temp_saves_.empty()) {
+                cancel_temp_auto_save_timer();
+            }
+        } else {
+            pending_temp_saves_.insert(id);
+            schedule_temp_auto_save_timer();
         }
     } else if (res.action == core::CheckboxWriteAction::WriteOpenedNoteToDisk) {
         const auto wide_path = platform::utf8_to_wide(rec->display_path);
@@ -690,6 +786,13 @@ SaveAsOutcome AppCoordinator::save_note_as(core::NoteId id, std::string_view des
             return SaveAsOutcome{false, commit, "NoteStore commit_save_as failed"};
         }
 
+        pending_temp_saves_.erase(id);
+        if (commit.obsolete_temp_file_id != core::kInvalidNoteId) {
+            pending_temp_saves_.erase(commit.obsolete_temp_file_id);
+        }
+        if (pending_temp_saves_.empty()) {
+            cancel_temp_auto_save_timer();
+        }
         if (commit.obsolete_temp_file_id != core::kInvalidNoteId &&
             has_valid_session_io(services_.session_io)) {
             (void)core::delete_temp_note_file(services_.session_io, commit.obsolete_temp_file_id);
@@ -992,6 +1095,7 @@ std::size_t AppCoordinator::restore_pending_popouts(HINSTANCE instance, bool sho
 }
 
 void AppCoordinator::prepare_for_quit() {
+    (void)flush_pending_temp_saves();
     cached_popout_states_ = collect_live_popout_states();
     popouts_cached_for_quit_ = true;
     quit_manifest_saved_ = false;
@@ -1087,6 +1191,9 @@ PopOutWindow* AppCoordinator::find_popout(core::NoteId id) const noexcept {
 
 void AppCoordinator::register_main_window(MainWindow* win) noexcept {
     registered_main_window_ = win;
+    if (win != nullptr && !pending_temp_saves_.empty()) {
+        win->schedule_temp_auto_save_timer();
+    }
 }
 
 void AppCoordinator::unregister_main_window(MainWindow* win) noexcept {
@@ -1115,8 +1222,11 @@ void AppCoordinator::request_open_or_focus_popout(core::NoteId id) {
     (void)open_or_focus_popout(id, nullptr, true);
 }
 
-void AppCoordinator::set_active_note_id(core::NoteId id) noexcept {
+void AppCoordinator::set_active_note_id(core::NoteId id) {
     if (id == core::kInvalidNoteId || store_.find(id) != nullptr) {
+        if (id != active_note_id_ && !pending_temp_saves_.empty()) {
+            (void)flush_pending_temp_saves();
+        }
         active_note_id_ = id;
     }
 }

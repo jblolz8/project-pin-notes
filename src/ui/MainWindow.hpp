@@ -51,6 +51,7 @@ struct MainWindowDialogHooks {
 class MainWindow {
 public:
     static constexpr wchar_t kWindowClassName[] = L"PinNotesMainWindowClass";
+    static constexpr UINT_PTR kTempAutoSaveTimerId = 3;
 
     explicit MainWindow(AppCoordinator& coordinator);
     ~MainWindow() noexcept;
@@ -82,6 +83,14 @@ public:
     // Prompts Save/Discard/Cancel if any Opened Note is Dirty, then destroys window cleanly.
     bool request_quit();
 
+    // Debounced Temporary Note auto-save timer controls (DEC-020).
+    void schedule_temp_auto_save_timer() noexcept;
+    void cancel_temp_auto_save_timer() noexcept;
+    bool is_temp_auto_save_timer_armed() const noexcept { return temp_auto_save_timer_armed_; }
+
+    // Inline Temporary Note rename control.
+    void begin_inline_rename(core::NoteId note_id);
+
     // Offscreen/direct paint helper for WM_PAINT and deterministic headless DIB tests.
     void paint_to_dc(HDC target_dc);
 
@@ -94,6 +103,8 @@ public:
 
     HWND hwnd() const noexcept { return hwnd_; }
     HWND search_edit_hwnd() const noexcept { return search_edit_; }
+    HWND rename_edit_hwnd() const noexcept { return rename_edit_; }
+    core::NoteId renaming_note_id() const noexcept { return renaming_note_id_; }
     core::LayerMode layer_mode() const noexcept { return layer_manager_.requested_layer(); }
     NotePaneView& note_pane() noexcept { return note_pane_; }
     const NotePaneView& note_pane() const noexcept { return note_pane_; }
@@ -172,7 +183,6 @@ private:
 
     void show_file_menu();
     void show_note_context_menu(core::NoteId note_id, bool is_temp, int screen_x, int screen_y);
-    void begin_inline_rename(core::NoteId note_id);
     void commit_inline_rename(bool apply);
 
     void action_new_temporary_note();
@@ -205,6 +215,7 @@ private:
     bool active_ = true;
     bool allow_quit_ = false;
     bool quit_state_cached_ = false;
+    bool temp_auto_save_timer_armed_ = false;
     int pressed_title_button_ = -1;
     bool pressed_file_btn_ = false;
     bool pressed_new_btn_ = false;

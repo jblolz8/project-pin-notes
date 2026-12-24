@@ -33,6 +33,10 @@
 
 namespace pin_notes::ui {
 
+inline constexpr UINT kTempAutoSaveDebounceMs = 400;
+inline constexpr UINT kTempAutoSaveRetryMs = 2000;
+inline constexpr std::string_view kSessionManifestBackupRelPath = "session.ini.bak";
+
 class MainWindow;
 class PopOutWindow;
 
@@ -127,6 +131,8 @@ public:
     bool close_opened_note(core::NoteId id);
 
     std::uint64_t edit_note_body(core::NoteId id, std::string restored_utf8_body);
+    bool flush_pending_temp_saves();
+    bool has_pending_temp_saves() const noexcept { return !pending_temp_saves_.empty(); }
     core::CheckboxToggleResult toggle_checkbox(core::NoteId id,
                                                std::uint64_t expected_rev,
                                                std::size_t mark_offset);
@@ -176,7 +182,7 @@ public:
         std::function<std::vector<core::PopOutWindowState>()> collect_popout_states);
     void request_open_or_focus_popout(core::NoteId id);
 
-    void set_active_note_id(core::NoteId id) noexcept;
+    void set_active_note_id(core::NoteId id);
     core::NoteId active_note_id() const noexcept;
 
     core::NoteStore& store() noexcept { return store_; }
@@ -210,6 +216,8 @@ private:
     static std::string resolve_canonical_key_for_path(std::string_view utf8_path,
                                                       std::wstring_view wide_path);
     void ensure_valid_active_note() noexcept;
+    void schedule_temp_auto_save_timer() noexcept;
+    void cancel_temp_auto_save_timer() noexcept;
     void erase_pending_popout_state(core::NoteId id) noexcept;
     void erase_popout_order(core::NoteId id) noexcept;
     std::vector<core::PopOutWindowState> collect_live_popout_states() const;
@@ -240,6 +248,9 @@ private:
     core::MainWindowState loaded_main_window_state_{};
     std::vector<core::PopOutWindowState> pending_popout_states_{};
     std::unordered_set<std::string> pending_retry_keys_{};
+    std::unordered_set<core::NoteId> pending_temp_saves_{};
+    bool pending_manifest_backup_ = false;
+    std::optional<std::string> pending_manifest_backup_bytes_{};
 
     std::function<void(core::NoteId)> on_open_or_focus_popout_{};
     std::function<void(core::NoteId)> on_close_popout_for_note_{};

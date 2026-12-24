@@ -50,6 +50,19 @@ std::optional<std::wstring> pick_save_file_dialog(
     return buf;
 }
 
+std::wstring format_save_error_message(std::wstring_view base_message,
+                                       std::string_view error_utf8) {
+    std::wstring msg(base_message);
+    if (!error_utf8.empty()) {
+        if (auto wide_err = platform::utf8_to_wide(error_utf8);
+            wide_err.has_value() && !wide_err->empty()) {
+            msg += L"\n\nDetails: ";
+            msg += *wide_err;
+        }
+    }
+    return msg;
+}
+
 bool execute_save_note_action(HWND hwnd,
                               AppCoordinator& coordinator,
                               core::NoteId note_id,
@@ -65,7 +78,9 @@ bool execute_save_note_action(HWND hwnd,
         return execute_save_note_as_action(hwnd, coordinator, note_id, callbacks);
     }
     coordinator.notify_user_message(
-        hwnd, L"Pin Notes — Save", L"Failed to save the note to disk.", MB_OK | MB_ICONERROR);
+        hwnd, L"Pin Notes — Save",
+        format_save_error_message(L"Failed to save the note to disk.", res.error),
+        MB_OK | MB_ICONERROR);
     return false;
 }
 
@@ -133,7 +148,8 @@ bool execute_save_note_as_action(HWND hwnd,
     const SaveAsOutcome res = coordinator.save_note_as(note_id, *dest_utf8);
     if (!res.ok) {
         coordinator.notify_user_message(
-            hwnd, L"Pin Notes — Save As", L"Failed to save the note to the selected path.",
+            hwnd, L"Pin Notes — Save As",
+            format_save_error_message(L"Failed to save the note to the selected path.", res.error),
             MB_OK | MB_ICONERROR);
         return false;
     }
