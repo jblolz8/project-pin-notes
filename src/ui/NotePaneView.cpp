@@ -322,7 +322,8 @@ HDWP NotePaneView::update_layout(const core::NoteStore& store,
                                  const core::RectDip& chapters_panel_dip,
                                  bool show_chapters_panel,
                                  float dpi_scale,
-                                 HDWP hdwp) {
+                                 HDWP hdwp,
+                                 bool rebuild_view_layout) {
     dpi_scale_ = sanitize_dpi(dpi_scale);
     middle_panel_px_ = to_win_rect(middle_panel_dip, dpi_scale_);
     chapters_panel_px_ = to_win_rect(chapters_panel_dip, dpi_scale_);
@@ -495,7 +496,12 @@ HDWP NotePaneView::update_layout(const core::NoteStore& store,
 
     // In Edit Mode with Chapters visible, parse headings only without building invisible ViewLayout.
     if (rec != nullptr && !edit_mode_) {
-        ensure_layout_up_to_date(store);
+        if (rebuild_view_layout) {
+            ensure_layout_up_to_date(store);
+        } else if (show_chapters_panel_) {
+            ensure_parsed_up_to_date(store);
+            clamp_scrolls();
+        }
     } else if (rec != nullptr && show_chapters_panel_) {
         ensure_parsed_up_to_date(store);
         clamp_scrolls();

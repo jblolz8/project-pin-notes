@@ -90,6 +90,34 @@ struct OpenedNoteEntry {
     bool operator==(const OpenedNoteEntry&) const = default;
 };
 
+inline constexpr int kDefaultLeftPanelWidthDip = 240;
+inline constexpr int kMinLeftPanelWidthDip = 140;
+inline constexpr int kMaxLeftPanelWidthDip = 420;
+
+inline constexpr int kDefaultChaptersPanelWidthDip = 220;
+inline constexpr int kMinChaptersPanelWidthDip = 140;
+inline constexpr int kMaxChaptersPanelWidthDip = 380;
+
+constexpr int clamp_left_panel_width_dip(int w) noexcept {
+    if (w < kMinLeftPanelWidthDip) {
+        return kMinLeftPanelWidthDip;
+    }
+    if (w > kMaxLeftPanelWidthDip) {
+        return kMaxLeftPanelWidthDip;
+    }
+    return w;
+}
+
+constexpr int clamp_chapters_panel_width_dip(int w) noexcept {
+    if (w < kMinChaptersPanelWidthDip) {
+        return kMinChaptersPanelWidthDip;
+    }
+    if (w > kMaxChaptersPanelWidthDip) {
+        return kMaxChaptersPanelWidthDip;
+    }
+    return w;
+}
+
 struct WindowBounds {
     int x = 100;
     int y = 100;
@@ -105,6 +133,8 @@ struct MainWindowState {
     WindowBounds bounds{};
     bool chapters_collapsed = false;
     bool left_panel_collapsed = false;
+    int left_panel_width_dip = kDefaultLeftPanelWidthDip;
+    int chapters_panel_width_dip = kDefaultChaptersPanelWidthDip;
 
     constexpr bool operator==(const MainWindowState&) const noexcept = default;
 };
@@ -114,6 +144,7 @@ struct PopOutWindowState {
     LayerMode layer = LayerMode::Normal;
     WindowBounds bounds{160, 160, 520, 480};
     bool chapters_collapsed = false;
+    int chapters_panel_width_dip = kDefaultChaptersPanelWidthDip;
 
     constexpr bool operator==(const PopOutWindowState&) const noexcept = default;
 };

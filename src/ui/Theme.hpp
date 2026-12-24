@@ -119,22 +119,51 @@ D2D1_COLOR_F to_d2d_color(COLORREF color) noexcept;
 Win98ChromeMetrics win98_chrome_metrics(bool maximized) noexcept;
 
 // Computes 3-panel Main Window geometry with Win98 outer frame inset, delegating to core::compute_main_layout.
-core::MainWindowLayout compute_win98_main_layout(core::SizeDip client_dip,
-                                                 core::NoteFormat format,
-                                                 core::ChaptersVisibility chapters,
-                                                 bool maximized,
-                                                 bool left_panel_collapsed = false) noexcept;
+core::MainWindowLayout compute_win98_main_layout(
+    core::SizeDip client_dip,
+    core::NoteFormat format,
+    core::ChaptersVisibility chapters,
+    bool maximized,
+    bool left_panel_collapsed = false,
+    float left_panel_width_dip = static_cast<float>(core::kDefaultLeftPanelWidthDip),
+    float chapters_panel_width_dip = static_cast<float>(core::kDefaultChaptersPanelWidthDip)) noexcept;
 
 // Computes 2-panel Pop-Out Window geometry with Win98 outer frame inset, delegating to core::compute_popout_layout.
-core::PopOutWindowLayout compute_win98_popout_layout(core::SizeDip client_dip,
-                                                     core::NoteFormat format,
-                                                     core::ChaptersVisibility chapters,
-                                                     bool maximized) noexcept;
+core::PopOutWindowLayout compute_win98_popout_layout(
+    core::SizeDip client_dip,
+    core::NoteFormat format,
+    core::ChaptersVisibility chapters,
+    bool maximized,
+    float chapters_panel_width_dip = static_cast<float>(core::kDefaultChaptersPanelWidthDip)) noexcept;
 
 // Coordinate conversion helpers between client DIPs and physical Win32 pixels.
 int dip_to_px(float dip, float dpi_scale) noexcept;
 RECT to_win_rect(const core::RectDip& r, float dpi_scale) noexcept;
 RECT to_win_rect(const core::RectPx& r) noexcept;
+
+inline constexpr float kSplitterHitWidthDip = 6.0f;
+
+// Computes a pixel-aligned hit rect centered on `splitter_dip` with ~kSplitterHitWidthDip grab
+// width, clamped strictly within `[min_left_px, max_right_px]` so adjacent panel inner content
+// and scrollbars are never overlapped at any DPI.
+RECT compute_splitter_hit_rect_px(const core::RectDip& splitter_dip,
+                                  float dpi_scale,
+                                  int min_left_px,
+                                  int max_right_px) noexcept;
+
+// Computes the clamped panel width (in DIP) during a horizontal splitter drag.
+// `sign` is +1.0f for a left-docked panel (growing right) and -1.0f for a right-docked panel
+// (growing left).
+int compute_splitter_drag_width_dip(int client_width_px,
+                                    float dpi_scale,
+                                    bool maximized,
+                                    int start_x_px,
+                                    int current_x_px,
+                                    int start_width_dip,
+                                    float sign,
+                                    float other_panel_plus_splitter_dip,
+                                    int min_width_dip,
+                                    int max_width_dip) noexcept;
 
 enum class ClassicCaptionGlyph {
     Minimize,
@@ -208,6 +237,12 @@ void draw_classic_window_frame(HDC dc,
                                HPEN pen_hi,
                                HPEN pen_sh,
                                HPEN pen_frame_dark) noexcept;
+
+// Draws a subtle classic Win98 etched vertical splitter grip inside `rc`.
+void draw_win98_splitter_grip(HDC dc,
+                              const RECT& rc,
+                              HPEN pen_hi,
+                              HPEN pen_sh) noexcept;
 
 // Draws pixel-crisp Windows Classic vector caption glyphs (no font characters) inside `rc`.
 void draw_classic_caption_glyph(HDC dc,

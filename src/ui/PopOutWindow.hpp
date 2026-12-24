@@ -82,6 +82,10 @@ public:
     core::NoteId note_id() const noexcept { return note_id_; }
     core::LayerMode layer_mode() const noexcept { return layer_manager_.requested_layer(); }
     bool shows_chapters_panel() const noexcept;
+    int chapters_panel_width_dip() const noexcept { return chapters_panel_width_dip_; }
+    const RECT& chapters_splitter_hit_rect_px() const noexcept { return chapters_splitter_hit_px_; }
+    bool is_dragging_splitter() const noexcept { return dragging_chapters_splitter_; }
+    bool wants_splitter_cursor(int x_px, int y_px) const noexcept;
     NotePaneView& note_pane() noexcept { return note_pane_; }
     const NotePaneView& note_pane() const noexcept { return note_pane_; }
     bool is_in_dispatch() const noexcept { return dispatch_depth_ > 0; }
@@ -121,7 +125,7 @@ private:
     void release_back_buffer() noexcept;
     void ensure_dc_render_target() noexcept;
 
-    void recompute_layout(bool defer_children);
+    void recompute_layout(bool defer_children, bool rebuild_view_layout = true);
     void update_window_title() noexcept;
     void handle_store_event(const core::NoteEvent& ev);
 
@@ -133,6 +137,9 @@ private:
     int hit_title_button(int x_px, int y_px) const noexcept;
     void trigger_title_button(TitleButtonId id);
     void update_hover_tooltip(int x_px, int y_px);
+    void update_splitter_drag(int x_px);
+    bool abort_splitter_drag_state() noexcept;
+    void cancel_splitter_drag();
 
     void request_close();
     bool action_save_note();
@@ -154,6 +161,12 @@ private:
     bool tracking_mouse_leave_ = false;
     int pressed_title_button_ = -1;
     int dispatch_depth_ = 0;
+    int chapters_panel_width_dip_ = core::kDefaultChaptersPanelWidthDip;
+    bool show_chapters_panel_ = false;
+    RECT chapters_splitter_hit_px_{};
+    bool dragging_chapters_splitter_ = false;
+    int splitter_drag_start_x_px_ = 0;
+    int splitter_drag_start_width_dip_ = 0;
 
     platform::WindowLayerManager layer_manager_{nullptr, false};
     core::SubscriptionId store_sub_id_ = core::kInvalidSubscriptionId;

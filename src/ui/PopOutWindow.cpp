@@ -24,6 +24,11 @@ bool contains_px(const core::RectPx& r, int x, int y) noexcept {
            y >= r.y && y < r.y + r.height;
 }
 
+bool pt_in_rect(const RECT& rc, int x, int y) noexcept {
+    return rc.right > rc.left && rc.bottom > rc.top &&
+           x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom;
+}
+
 std::wstring build_popout_caption(const core::NoteRecord* rec) {
     if (rec == nullptr) {
         return L"Pin Notes";
@@ -88,7 +93,7 @@ bool PopOutWindow::create(HINSTANCE instance,
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = &PopOutWindow::static_wnd_proc;
     wc.hInstance = instance_;
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
@@ -104,6 +109,9 @@ bool PopOutWindow::create(HINSTANCE instance,
 
     const core::PopOutWindowState defaults{};
     const core::PopOutWindowState& state = (initial_state != nullptr) ? *initial_state : defaults;
+    chapters_panel_width_dip_ =
+        core::clamp_chapters_panel_width_dip(state.chapters_panel_width_dip);
+    dragging_chapters_splitter_ = false;
     const int init_w = std::max(kMinPopOutWidthDip, state.bounds.width);
     const int init_h = std::max(kMinPopOutHeightDip, state.bounds.height);
     const int init_x = state.bounds.x;
@@ -199,6 +207,7 @@ void PopOutWindow::destroy() noexcept {
         store_sub_id_ = core::kInvalidSubscriptionId;
     }
     info_tip_.destroy();
+    abort_splitter_drag_state();
     tracking_mouse_leave_ = false;
     note_pane_.destroy();
     if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
@@ -270,6 +279,10 @@ core::PopOutWindowState PopOutWindow::capture_window_state() const noexcept {
                     ? capture_normal_window_bounds(hwnd_)
                     : last_bounds_;
     st.chapters_collapsed = note_pane_.chapters_collapsed();
+    const int committed_chap = dragging_chapters_splitter_
+                                   ? splitter_drag_start_width_dip_
+                                   : chapters_panel_width_dip_;
+    st.chapters_panel_width_dip = core::clamp_chapters_panel_width_dip(committed_chap);
     return st;
 }
 
@@ -365,7 +378,7 @@ void PopOutWindow::release_back_buffer() noexcept {
     back_height_ = 0;
 }
 
-void PopOutWindow::recompute_layout(bool defer_children) {
+void PopOutWindow::recompute_layout(bool defer_children, bool rebuild_view_layout) {
     RECT cr{};
     if (hwnd_ == nullptr || ::GetClientRect(hwnd_, &cr) == FALSE) {
         return;
@@ -387,8 +400,28 @@ void PopOutWindow::recompute_layout(bool defer_children) {
     const core::ChaptersVisibility chap_vis = note_pane_.chapters_collapsed()
                                                   ? core::ChaptersVisibility::Collapsed
                                                   : core::ChaptersVisibility::Expanded;
-    const core::PopOutWindowLayout layout =
-        compute_win98_popout_layout(client_dip, fmt, chap_vis, zoomed);
+    core::PopOutWindowLayout layout = compute_win98_popout_layout(
+        client_dip, fmt, chap_vis, zoomed, static_cast<float>(chapters_panel_width_dip_));
+
+    if (dragging_chapters_splitter_ && !layout.show_chapters_panel) {
+        abort_splitter_drag_state();
+        rebuild_view_layout = true;
+        layout = compute_win98_popout_layout(
+            client_dip, fmt, chap_vis, zoomed, static_cast<float>(chapters_panel_width_dip_));
+    }
+
+    const RECT middle_panel_rect_px = to_win_rect(layout.middle_panel, scale);
+    const RECT chapters_panel_rect_px =
+        layout.show_chapters_panel ? to_win_rect(layout.chapters_panel, scale) : RECT{};
+
+    show_chapters_panel_ = layout.show_chapters_panel;
+    chapters_splitter_hit_px_ =
+        layout.show_chapters_panel
+            ? compute_splitter_hit_rect_px(
+                  layout.chapters_splitter, scale,
+                  std::max<int>(0, static_cast<int>(middle_panel_rect_px.right) - 2),
+                  std::min<int>(width, static_cast<int>(chapters_panel_rect_px.left) + 2))
+            : RECT{};
 
     // Title bar buttons (eXperience11 Classic: uniform 16x14 icon buttons).
     caption_buttons_ = compute_win98_caption_buttons(
@@ -400,7 +433,8 @@ void PopOutWindow::recompute_layout(bool defer_children) {
 
     HDWP hdwp = defer_children ? ::BeginDeferWindowPos(1) : nullptr;
     hdwp = note_pane_.update_layout(coordinator_.store(), layout.middle_panel,
-                                    layout.chapters_panel, layout.show_chapters_panel, scale, hdwp);
+                                    layout.chapters_panel, layout.show_chapters_panel, scale, hdwp,
+                                    rebuild_view_layout);
     note_pane_.commit_deferred_layout(hdwp);
 }
 
@@ -516,8 +550,8 @@ void PopOutWindow::paint_to_dc(HDC target_dc) {
     const core::ChaptersVisibility chap_vis = note_pane_.chapters_collapsed()
                                                   ? core::ChaptersVisibility::Collapsed
                                                   : core::ChaptersVisibility::Expanded;
-    const core::PopOutWindowLayout layout =
-        compute_win98_popout_layout(client_dip, fmt, chap_vis, zoomed);
+    const core::PopOutWindowLayout layout = compute_win98_popout_layout(
+        client_dip, fmt, chap_vis, zoomed, static_cast<float>(chapters_panel_width_dip_));
 
     // 1. Base Win98 #D4D0C8 chrome fill.
     ::FillRect(dc, &cr, brush_chrome_.get());
@@ -532,6 +566,12 @@ void PopOutWindow::paint_to_dc(HDC target_dc) {
         dc_rt_.reset();
         ensure_dc_render_target();
         (void)note_pane_.paint(dc, dc_rt_.get(), coordinator_.store());
+    }
+
+    // 3b. Classic Win98 etched splitter grip on visible Chapters splitter.
+    if (layout.show_chapters_panel && !layout.chapters_splitter.empty()) {
+        draw_win98_splitter_grip(dc, to_win_rect(layout.chapters_splitter, scale), pen_hi_.get(),
+                                 pen_sh_.get());
     }
 
     // 4. Outer 2px raised 3D eXperience11 Classic window frame when not maximized.
@@ -554,8 +594,65 @@ int PopOutWindow::hit_title_button(int x_px, int y_px) const noexcept {
     return -1;
 }
 
+bool PopOutWindow::wants_splitter_cursor(int x_px, int y_px) const noexcept {
+    return show_chapters_panel_ && pt_in_rect(chapters_splitter_hit_px_, x_px, y_px);
+}
+
+void PopOutWindow::update_splitter_drag(int x_px) {
+    if (!dragging_chapters_splitter_ || hwnd_ == nullptr) {
+        return;
+    }
+    RECT cr{};
+    if (::GetClientRect(hwnd_, &cr) == FALSE) {
+        return;
+    }
+    const int width_px = static_cast<int>(cr.right - cr.left);
+    if (width_px <= 0) {
+        return;
+    }
+
+    const float scale = get_window_dpi_scale(hwnd_);
+    const bool zoomed = (::IsZoomed(hwnd_) != FALSE);
+    const int clamped = compute_splitter_drag_width_dip(
+        width_px, scale, zoomed, splitter_drag_start_x_px_, x_px,
+        splitter_drag_start_width_dip_, -1.0f, 0.0f, core::kMinChaptersPanelWidthDip,
+        core::kMaxChaptersPanelWidthDip);
+    if (clamped != chapters_panel_width_dip_) {
+        chapters_panel_width_dip_ = clamped;
+        recompute_layout(true, /*rebuild_view_layout=*/false);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+bool PopOutWindow::abort_splitter_drag_state() noexcept {
+    if (!dragging_chapters_splitter_) {
+        return false;
+    }
+    const int restore_width = splitter_drag_start_width_dip_;
+    dragging_chapters_splitter_ = false;
+    chapters_panel_width_dip_ = core::clamp_chapters_panel_width_dip(restore_width);
+    if (hwnd_ != nullptr && ::GetCapture() == hwnd_) {
+        ::ReleaseCapture();
+    }
+    return true;
+}
+
+void PopOutWindow::cancel_splitter_drag() {
+    if (!abort_splitter_drag_state()) {
+        return;
+    }
+    if (hwnd_ != nullptr) {
+        recompute_layout(true);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
 void PopOutWindow::update_hover_tooltip(int x_px, int y_px) {
     if (hwnd_ == nullptr) {
+        return;
+    }
+    if (wants_splitter_cursor(x_px, y_px)) {
+        info_tip_.hide();
         return;
     }
     const float scale = get_window_dpi_scale(hwnd_);
@@ -634,6 +731,10 @@ bool PopOutWindow::translate_shortcut_message(const MSG& msg) {
     }
     if (msg.hwnd != hwnd_ && ::IsChild(hwnd_, msg.hwnd) == FALSE) {
         return false;
+    }
+    if (msg.wParam == VK_ESCAPE && dragging_chapters_splitter_) {
+        cancel_splitter_drag();
+        return true;
     }
     auto query_key = [&](int vk) -> SHORT {
         return dialog_hooks_.get_key_state ? dialog_hooks_.get_key_state(vk) : ::GetKeyState(vk);
@@ -772,6 +873,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             if (lparam == 0) {
                 return 0;
             }
+            abort_splitter_drag_state();
             info_tip_.hide();
             const UINT new_dpi = HIWORD(wparam);
             const float new_scale = (new_dpi != 0u) ? (static_cast<float>(new_dpi) / 96.0f)
@@ -852,8 +954,16 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
 
         case WM_SETCURSOR:
             if (LOWORD(lparam) == HTCLIENT) {
+                if (dragging_chapters_splitter_) {
+                    ::SetCursor(::LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
                 POINT pt{};
                 if (::GetCursorPos(&pt) != FALSE && ::ScreenToClient(hwnd, &pt) != FALSE) {
+                    if (wants_splitter_cursor(pt.x, pt.y)) {
+                        ::SetCursor(::LoadCursorW(nullptr, IDC_SIZEWE));
+                        return TRUE;
+                    }
                     if (note_pane_.wants_hand_cursor(coordinator_.store(), pt.x, pt.y)) {
                         ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
@@ -862,10 +972,40 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             }
             break;
 
+        case WM_KEYDOWN:
+            if (wparam == VK_ESCAPE && dragging_chapters_splitter_) {
+                cancel_splitter_drag();
+                return 0;
+            }
+            break;
+
+        case WM_LBUTTONDBLCLK: {
+            const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+            const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            info_tip_.hide();
+            if (show_chapters_panel_ && pt_in_rect(chapters_splitter_hit_px_, x, y)) {
+                if (chapters_panel_width_dip_ != core::kDefaultChaptersPanelWidthDip) {
+                    chapters_panel_width_dip_ = core::kDefaultChaptersPanelWidthDip;
+                    recompute_layout(true);
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                    (void)coordinator_.save_session_manifest();
+                }
+                return 0;
+            }
+            break;
+        }
+
         case WM_LBUTTONDOWN: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
             info_tip_.hide();
+            if (show_chapters_panel_ && pt_in_rect(chapters_splitter_hit_px_, x, y)) {
+                dragging_chapters_splitter_ = true;
+                splitter_drag_start_x_px_ = x;
+                splitter_drag_start_width_dip_ = chapters_panel_width_dip_;
+                ::SetCapture(hwnd);
+                return 0;
+            }
             pressed_title_button_ = hit_title_button(x, y);
             if (pressed_title_button_ >= 0) {
                 ::SetCapture(hwnd);
@@ -896,6 +1036,11 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                     tracking_mouse_leave_ = true;
                 }
             }
+            if (dragging_chapters_splitter_) {
+                info_tip_.hide();
+                update_splitter_drag(x);
+                return 0;
+            }
             if (note_pane_.handle_mouse_move(coordinator_.store(), x, y)) {
                 info_tip_.hide();
                 ::InvalidateRect(hwnd, nullptr, FALSE);
@@ -917,6 +1062,19 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         case WM_LBUTTONUP: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            if (dragging_chapters_splitter_) {
+                const int prev_width = splitter_drag_start_width_dip_;
+                dragging_chapters_splitter_ = false;
+                if (::GetCapture() == hwnd) {
+                    ::ReleaseCapture();
+                }
+                recompute_layout(true);
+                if (chapters_panel_width_dip_ != prev_width) {
+                    (void)coordinator_.save_session_manifest();
+                }
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (pressed_title_button_ >= 0) {
                 const int idx = pressed_title_button_;
                 pressed_title_button_ = -1;
@@ -950,6 +1108,9 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
 
         case WM_CAPTURECHANGED:
             info_tip_.hide();
+            if (dragging_chapters_splitter_) {
+                cancel_splitter_drag();
+            }
             pressed_title_button_ = -1;
             note_pane_.handle_capture_changed();
             ::InvalidateRect(hwnd, nullptr, FALSE);
@@ -967,6 +1128,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         }
 
         case WM_DESTROY: {
+            abort_splitter_drag_state();
             last_bounds_ = capture_normal_window_bounds(hwnd);
             if (store_sub_id_ != core::kInvalidSubscriptionId) {
                 coordinator_.store().unsubscribe(store_sub_id_);

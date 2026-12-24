@@ -150,7 +150,7 @@ bool MainWindow::create(HINSTANCE instance,
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = &MainWindow::static_wnd_proc;
     wc.hInstance = instance_;
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
@@ -165,6 +165,11 @@ bool MainWindow::create(HINSTANCE instance,
 
     const core::MainWindowState& saved = coordinator_.loaded_main_window_state();
     left_panel_collapsed_ = saved.left_panel_collapsed;
+    left_panel_width_dip_ = core::clamp_left_panel_width_dip(saved.left_panel_width_dip);
+    chapters_panel_width_dip_ =
+        core::clamp_chapters_panel_width_dip(saved.chapters_panel_width_dip);
+    dragging_splitter_ = SplitterDragKind::None;
+    splitter_drag_chapters_was_shown_ = false;
     const int init_w = std::max(kMinWindowWidthDip, saved.bounds.width);
     const int init_h = std::max(kMinWindowHeightDip, saved.bounds.height);
     const int init_x = saved.bounds.x;
@@ -298,6 +303,7 @@ void MainWindow::destroy() noexcept {
         store_sub_id_ = core::kInvalidSubscriptionId;
     }
     commit_inline_rename(false);
+    abort_splitter_drag_state();
     info_tip_.destroy();
     tracking_mouse_leave_ = false;
     note_pane_.destroy();
@@ -418,7 +424,7 @@ void MainWindow::release_back_buffer() noexcept {
     back_height_ = 0;
 }
 
-void MainWindow::recompute_layout(bool defer_children) {
+void MainWindow::recompute_layout(bool defer_children, bool rebuild_view_layout) {
     RECT cr{};
     if (hwnd_ == nullptr || ::GetClientRect(hwnd_, &cr) == FALSE) {
         return;
@@ -440,8 +446,19 @@ void MainWindow::recompute_layout(bool defer_children) {
     const core::ChaptersVisibility chap_vis = note_pane_.chapters_collapsed()
                                                   ? core::ChaptersVisibility::Collapsed
                                                   : core::ChaptersVisibility::Expanded;
-    const core::MainWindowLayout layout =
-        compute_win98_main_layout(client_dip, fmt, chap_vis, zoomed, left_panel_collapsed_);
+    core::MainWindowLayout layout = compute_win98_main_layout(
+        client_dip, fmt, chap_vis, zoomed, left_panel_collapsed_,
+        static_cast<float>(left_panel_width_dip_), static_cast<float>(chapters_panel_width_dip_));
+
+    if ((dragging_splitter_ == SplitterDragKind::Left && !layout.show_left_panel) ||
+        (dragging_splitter_ == SplitterDragKind::Chapters && !layout.show_chapters_panel)) {
+        abort_splitter_drag_state();
+        rebuild_view_layout = true;
+        layout = compute_win98_main_layout(
+            client_dip, fmt, chap_vis, zoomed, left_panel_collapsed_,
+            static_cast<float>(left_panel_width_dip_),
+            static_cast<float>(chapters_panel_width_dip_));
+    }
 
     // Title bar buttons (eXperience11 Classic: uniform 16x14 icon buttons).
     caption_buttons_ = compute_win98_caption_buttons(
@@ -451,11 +468,32 @@ void MainWindow::recompute_layout(bool defer_children) {
         interactive_caption_rects_[i] = caption_buttons_[i].rect;
     }
 
-    // Left Panel layout.
+    // Left Panel & Splitter hit-test layout (clamped clear of adjacent 2px inner panel wells).
+    const RECT left_panel_rect_px =
+        layout.show_left_panel ? to_win_rect(layout.left_panel, scale) : RECT{};
+    const RECT middle_panel_rect_px = to_win_rect(layout.middle_panel, scale);
+    const RECT chapters_panel_rect_px =
+        layout.show_chapters_panel ? to_win_rect(layout.chapters_panel, scale) : RECT{};
+
     show_left_panel_ = layout.show_left_panel;
+    show_chapters_panel_ = layout.show_chapters_panel;
+    left_splitter_hit_px_ =
+        layout.show_left_panel
+            ? compute_splitter_hit_rect_px(
+                  layout.left_splitter, scale,
+                  std::max<int>(0, static_cast<int>(left_panel_rect_px.right) - 2),
+                  std::min<int>(width, static_cast<int>(middle_panel_rect_px.left) + 2))
+            : RECT{};
+    chapters_splitter_hit_px_ =
+        layout.show_chapters_panel
+            ? compute_splitter_hit_rect_px(
+                  layout.chapters_splitter, scale,
+                  std::max<int>(0, static_cast<int>(middle_panel_rect_px.right) - 2),
+                  std::min<int>(width, static_cast<int>(chapters_panel_rect_px.left) + 2))
+            : RECT{};
     note_pane_.set_left_panel_visible(layout.show_left_panel);
     if (layout.show_left_panel) {
-        left_panel_px_ = to_win_rect(layout.left_panel, scale);
+        left_panel_px_ = left_panel_rect_px;
         RECT inner = left_panel_px_;
         ::InflateRect(&inner, -2, -2);
         const int lh_h = dip_to_px(kLeftHeaderHeightDip, scale);
@@ -500,7 +538,8 @@ void MainWindow::recompute_layout(bool defer_children) {
                                      scale, hdwp);
 
     hdwp = note_pane_.update_layout(coordinator_.store(), layout.middle_panel,
-                                    layout.chapters_panel, layout.show_chapters_panel, scale, hdwp);
+                                    layout.chapters_panel, layout.show_chapters_panel, scale, hdwp,
+                                    rebuild_view_layout);
     note_pane_.commit_deferred_layout(hdwp);
 }
 
@@ -713,7 +752,72 @@ void MainWindow::restore_or_focus() {
     ::SetForegroundWindow(hwnd_);
 }
 
+void MainWindow::apply_tray_layer_mode(core::LayerMode target) {
+    if (hwnd_ == nullptr || ::IsWindow(hwnd_) == FALSE) {
+        return;
+    }
+    switch (target) {
+        case core::LayerMode::Normal:
+        case core::LayerMode::AlwaysOnTop:
+        case core::LayerMode::DesktopPinned:
+            break;
+        default:
+            return;
+    }
+
+    cancel_splitter_drag();
+    info_tip_.hide();
+    commit_inline_rename(true);
+
+    const bool was_visible = (::IsWindowVisible(hwnd_) != FALSE);
+    const bool is_desktop = (target == core::LayerMode::DesktopPinned);
+    (void)layer_manager_.apply_mode(target);
+
+    auto show_with_cmd = [&](int cmd_show, bool bring_foreground) {
+        if (dialog_hooks_.on_show_window) {
+            dialog_hooks_.on_show_window(hwnd_, cmd_show);
+            layer_manager_.set_visible(true);
+            return;
+        }
+        ::ShowWindow(hwnd_, cmd_show);
+        layer_manager_.set_visible(::IsWindowVisible(hwnd_) != FALSE);
+        if (is_desktop) {
+            if (layer_manager_.desktop_attached()) {
+                ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+        } else if (bring_foreground) {
+            ::SetForegroundWindow(hwnd_);
+        }
+    };
+
+    if (!was_visible) {
+        // Restore from Tray-Resident State (stay hidden in headless tests unless hooked/tray enabled).
+        if (coordinator_.tray_enabled() || static_cast<bool>(dialog_hooks_.on_show_window)) {
+            if (is_desktop) {
+                const int show_cmd = (::IsZoomed(hwnd_) != FALSE) ? SW_SHOWNA : SW_SHOWNOACTIVATE;
+                show_with_cmd(show_cmd, false);
+            } else {
+                const int show_cmd = (::IsIconic(hwnd_) != FALSE) ? SW_RESTORE : SW_SHOW;
+                show_with_cmd(show_cmd, true);
+            }
+        }
+    } else if (::IsIconic(hwnd_) != FALSE) {
+        if (is_desktop) {
+            show_with_cmd(SW_SHOWNOACTIVATE, false);
+        } else {
+            show_with_cmd(SW_RESTORE, true);
+        }
+    }
+
+    recompute_layout(true);
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+    coordinator_.cache_main_window_state(capture_window_state());
+    (void)coordinator_.save_session_manifest();
+}
+
 bool MainWindow::request_quit() {
+    cancel_splitter_drag();
     commit_inline_rename(true);
 
     if (coordinator_.store().has_dirty_opened_notes()) {
@@ -782,12 +886,23 @@ core::MainWindowState MainWindow::capture_window_state() const noexcept {
     st.bounds = (hwnd_ != nullptr) ? capture_normal_window_bounds(hwnd_) : core::WindowBounds{};
     st.chapters_collapsed = note_pane_.chapters_collapsed();
     st.left_panel_collapsed = left_panel_collapsed_;
+    const int committed_left = (dragging_splitter_ == SplitterDragKind::Left)
+                                   ? splitter_drag_start_width_dip_
+                                   : left_panel_width_dip_;
+    const int committed_chap = (dragging_splitter_ == SplitterDragKind::Chapters)
+                                   ? splitter_drag_start_width_dip_
+                                   : chapters_panel_width_dip_;
+    st.left_panel_width_dip = core::clamp_left_panel_width_dip(committed_left);
+    st.chapters_panel_width_dip = core::clamp_chapters_panel_width_dip(committed_chap);
     return st;
 }
 
 void MainWindow::set_left_panel_collapsed(bool collapsed) {
     if (left_panel_collapsed_ == collapsed) {
         return;
+    }
+    if (dragging_splitter_ == SplitterDragKind::Left) {
+        cancel_splitter_drag();
     }
     commit_inline_rename(true);
     info_tip_.hide();
@@ -1064,8 +1179,9 @@ void MainWindow::paint_to_dc(HDC target_dc) {
     const core::ChaptersVisibility chap_vis = note_pane_.chapters_collapsed()
                                                   ? core::ChaptersVisibility::Collapsed
                                                   : core::ChaptersVisibility::Expanded;
-    const core::MainWindowLayout layout =
-        compute_win98_main_layout(client_dip, fmt, chap_vis, zoomed, left_panel_collapsed_);
+    const core::MainWindowLayout layout = compute_win98_main_layout(
+        client_dip, fmt, chap_vis, zoomed, left_panel_collapsed_,
+        static_cast<float>(left_panel_width_dip_), static_cast<float>(chapters_panel_width_dip_));
 
     // 1. Base Win98 #D4D0C8 chrome fill.
     ::FillRect(dc, &cr, brush_chrome_.get());
@@ -1083,6 +1199,16 @@ void MainWindow::paint_to_dc(HDC target_dc) {
         dc_rt_.reset();
         ensure_dc_render_target();
         (void)note_pane_.paint(dc, dc_rt_.get(), coordinator_.store());
+    }
+
+    // 4b. Classic Win98 etched splitter grips on visible splitters.
+    if (layout.show_left_panel && !layout.left_splitter.empty()) {
+        draw_win98_splitter_grip(dc, to_win_rect(layout.left_splitter, scale), pen_hi_.get(),
+                                 pen_sh_.get());
+    }
+    if (layout.show_chapters_panel && !layout.chapters_splitter.empty()) {
+        draw_win98_splitter_grip(dc, to_win_rect(layout.chapters_splitter, scale), pen_hi_.get(),
+                                 pen_sh_.get());
     }
 
     // 5. Outer 2px raised 3D eXperience11 Classic window frame when not maximized.
@@ -1144,8 +1270,92 @@ const MainWindow::ListRowHit* MainWindow::hit_list_row(int x_px, int y_px) const
     return nullptr;
 }
 
+bool MainWindow::wants_splitter_cursor(int x_px, int y_px) const noexcept {
+    return (show_left_panel_ && pt_in_rect(left_splitter_hit_px_, x_px, y_px)) ||
+           (show_chapters_panel_ && pt_in_rect(chapters_splitter_hit_px_, x_px, y_px));
+}
+
+void MainWindow::update_splitter_drag(int x_px) {
+    if (dragging_splitter_ == SplitterDragKind::None || hwnd_ == nullptr) {
+        return;
+    }
+    RECT cr{};
+    if (::GetClientRect(hwnd_, &cr) == FALSE) {
+        return;
+    }
+    const int width_px = static_cast<int>(cr.right - cr.left);
+    if (width_px <= 0) {
+        return;
+    }
+
+    const float scale = get_window_dpi_scale(hwnd_);
+    const bool zoomed = (::IsZoomed(hwnd_) != FALSE);
+    const float split_w = default_win98_theme().splitter_thickness_dip;
+
+    if (dragging_splitter_ == SplitterDragKind::Left) {
+        const float other_w =
+            (splitter_drag_chapters_was_shown_ && show_chapters_panel_)
+                ? (static_cast<float>(chapters_panel_width_dip_) + split_w)
+                : 0.0f;
+        const int clamped = compute_splitter_drag_width_dip(
+            width_px, scale, zoomed, splitter_drag_start_x_px_, x_px,
+            splitter_drag_start_width_dip_, +1.0f, other_w, core::kMinLeftPanelWidthDip,
+            core::kMaxLeftPanelWidthDip);
+        if (clamped != left_panel_width_dip_) {
+            left_panel_width_dip_ = clamped;
+            recompute_layout(true, /*rebuild_view_layout=*/false);
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    } else if (dragging_splitter_ == SplitterDragKind::Chapters) {
+        const float other_w =
+            show_left_panel_ ? (static_cast<float>(left_panel_width_dip_) + split_w) : 0.0f;
+        const int clamped = compute_splitter_drag_width_dip(
+            width_px, scale, zoomed, splitter_drag_start_x_px_, x_px,
+            splitter_drag_start_width_dip_, -1.0f, other_w, core::kMinChaptersPanelWidthDip,
+            core::kMaxChaptersPanelWidthDip);
+        if (clamped != chapters_panel_width_dip_) {
+            chapters_panel_width_dip_ = clamped;
+            recompute_layout(true, /*rebuild_view_layout=*/false);
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+}
+
+bool MainWindow::abort_splitter_drag_state() noexcept {
+    if (dragging_splitter_ == SplitterDragKind::None) {
+        return false;
+    }
+    const SplitterDragKind kind = dragging_splitter_;
+    const int restore_width = splitter_drag_start_width_dip_;
+    dragging_splitter_ = SplitterDragKind::None;
+    splitter_drag_chapters_was_shown_ = false;
+    if (kind == SplitterDragKind::Left) {
+        left_panel_width_dip_ = core::clamp_left_panel_width_dip(restore_width);
+    } else if (kind == SplitterDragKind::Chapters) {
+        chapters_panel_width_dip_ = core::clamp_chapters_panel_width_dip(restore_width);
+    }
+    if (hwnd_ != nullptr && ::GetCapture() == hwnd_) {
+        ::ReleaseCapture();
+    }
+    return true;
+}
+
+void MainWindow::cancel_splitter_drag() {
+    if (!abort_splitter_drag_state()) {
+        return;
+    }
+    if (hwnd_ != nullptr) {
+        recompute_layout(true);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
 void MainWindow::update_hover_tooltip(int x_px, int y_px) {
     if (hwnd_ == nullptr) {
+        return;
+    }
+    if (wants_splitter_cursor(x_px, y_px)) {
+        info_tip_.hide();
         return;
     }
     const float scale = get_window_dpi_scale(hwnd_);
@@ -1697,6 +1907,10 @@ bool MainWindow::translate_shortcut_message(const MSG& msg) {
     if (msg.hwnd != hwnd_ && ::IsChild(hwnd_, msg.hwnd) == FALSE) {
         return false;
     }
+    if (msg.wParam == VK_ESCAPE && dragging_splitter_ != SplitterDragKind::None) {
+        cancel_splitter_drag();
+        return true;
+    }
     auto query_key = [&](int vk) -> SHORT {
         return dialog_hooks_.get_key_state ? dialog_hooks_.get_key_state(vk) : ::GetKeyState(vk);
     };
@@ -1822,10 +2036,20 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         } else if (cb == platform::TrayCallbackResult::ContextMenuRequested) {
             const bool startup_on = coordinator_.is_run_on_startup_enabled();
             const platform::TrayMenuAction action =
-                coordinator_.tray_controller().show_context_menu(hwnd, startup_on);
+                coordinator_.tray_controller().show_context_menu(
+                    hwnd, startup_on, layer_manager_.requested_layer());
             switch (action) {
                 case platform::TrayMenuAction::Open:
                     restore_or_focus();
+                    break;
+                case platform::TrayMenuAction::SetLayerNormal:
+                    apply_tray_layer_mode(core::LayerMode::Normal);
+                    break;
+                case platform::TrayMenuAction::SetLayerAlwaysOnTop:
+                    apply_tray_layer_mode(core::LayerMode::AlwaysOnTop);
+                    break;
+                case platform::TrayMenuAction::SetLayerDesktopPinned:
+                    apply_tray_layer_mode(core::LayerMode::DesktopPinned);
                     break;
                 case platform::TrayMenuAction::ToggleRunOnStartup:
                     (void)coordinator_.toggle_run_on_startup(hwnd);
@@ -1944,6 +2168,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             if (lparam == 0) {
                 return 0;
             }
+            abort_splitter_drag_state();
             info_tip_.hide();
             const UINT new_dpi = HIWORD(wparam);
             const float new_scale = (new_dpi != 0u) ? (static_cast<float>(new_dpi) / 96.0f)
@@ -2025,8 +2250,16 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
 
         case WM_SETCURSOR:
             if (LOWORD(lparam) == HTCLIENT) {
+                if (dragging_splitter_ != SplitterDragKind::None) {
+                    ::SetCursor(::LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
                 POINT pt{};
                 if (::GetCursorPos(&pt) != FALSE && ::ScreenToClient(hwnd, &pt) != FALSE) {
+                    if (wants_splitter_cursor(pt.x, pt.y)) {
+                        ::SetCursor(::LoadCursorW(nullptr, IDC_SIZEWE));
+                        return TRUE;
+                    }
                     if (note_pane_.wants_hand_cursor(coordinator_.store(), pt.x, pt.y)) {
                         ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
@@ -2035,11 +2268,64 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             }
             break;
 
+        case WM_KEYDOWN:
+            if (wparam == VK_ESCAPE && dragging_splitter_ != SplitterDragKind::None) {
+                cancel_splitter_drag();
+                return 0;
+            }
+            break;
+
+        case WM_LBUTTONDBLCLK: {
+            const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+            const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            info_tip_.hide();
+            if (show_left_panel_ && pt_in_rect(left_splitter_hit_px_, x, y)) {
+                commit_inline_rename(true);
+                if (left_panel_width_dip_ != core::kDefaultLeftPanelWidthDip) {
+                    left_panel_width_dip_ = core::kDefaultLeftPanelWidthDip;
+                    recompute_layout(true);
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                    coordinator_.cache_main_window_state(capture_window_state());
+                    (void)coordinator_.save_session_manifest();
+                }
+                return 0;
+            }
+            if (show_chapters_panel_ && pt_in_rect(chapters_splitter_hit_px_, x, y)) {
+                commit_inline_rename(true);
+                if (chapters_panel_width_dip_ != core::kDefaultChaptersPanelWidthDip) {
+                    chapters_panel_width_dip_ = core::kDefaultChaptersPanelWidthDip;
+                    recompute_layout(true);
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                    coordinator_.cache_main_window_state(capture_window_state());
+                    (void)coordinator_.save_session_manifest();
+                }
+                return 0;
+            }
+            break;
+        }
+
         case WM_LBUTTONDOWN: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
             info_tip_.hide();
             commit_inline_rename(true);
+
+            if (show_left_panel_ && pt_in_rect(left_splitter_hit_px_, x, y)) {
+                dragging_splitter_ = SplitterDragKind::Left;
+                splitter_drag_start_x_px_ = x;
+                splitter_drag_start_width_dip_ = left_panel_width_dip_;
+                splitter_drag_chapters_was_shown_ = show_chapters_panel_;
+                ::SetCapture(hwnd);
+                return 0;
+            }
+            if (show_chapters_panel_ && pt_in_rect(chapters_splitter_hit_px_, x, y)) {
+                dragging_splitter_ = SplitterDragKind::Chapters;
+                splitter_drag_start_x_px_ = x;
+                splitter_drag_start_width_dip_ = chapters_panel_width_dip_;
+                splitter_drag_chapters_was_shown_ = false;
+                ::SetCapture(hwnd);
+                return 0;
+            }
 
             pressed_title_button_ = hit_title_button(x, y);
             if (pressed_title_button_ >= 0) {
@@ -2090,6 +2376,11 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     tracking_mouse_leave_ = true;
                 }
             }
+            if (dragging_splitter_ != SplitterDragKind::None) {
+                info_tip_.hide();
+                update_splitter_drag(x);
+                return 0;
+            }
             if (note_pane_.handle_mouse_move(coordinator_.store(), x, y)) {
                 info_tip_.hide();
                 ::InvalidateRect(hwnd, nullptr, FALSE);
@@ -2111,6 +2402,25 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case WM_LBUTTONUP: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            if (dragging_splitter_ != SplitterDragKind::None) {
+                const SplitterDragKind kind = dragging_splitter_;
+                const int prev_width = splitter_drag_start_width_dip_;
+                dragging_splitter_ = SplitterDragKind::None;
+                splitter_drag_chapters_was_shown_ = false;
+                if (::GetCapture() == hwnd) {
+                    ::ReleaseCapture();
+                }
+                recompute_layout(true);
+                const int final_width = (kind == SplitterDragKind::Left)
+                                            ? left_panel_width_dip_
+                                            : chapters_panel_width_dip_;
+                if (final_width != prev_width) {
+                    coordinator_.cache_main_window_state(capture_window_state());
+                    (void)coordinator_.save_session_manifest();
+                }
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (pressed_title_button_ >= 0) {
                 const int idx = pressed_title_button_;
                 pressed_title_button_ = -1;
@@ -2192,6 +2502,9 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
 
         case WM_CAPTURECHANGED:
             info_tip_.hide();
+            if (dragging_splitter_ != SplitterDragKind::None) {
+                cancel_splitter_drag();
+            }
             pressed_title_button_ = -1;
             pressed_file_btn_ = false;
             pressed_new_btn_ = false;
@@ -2212,6 +2525,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         }
 
         case WM_DESTROY:
+            abort_splitter_drag_state();
             if (!quit_state_cached_) {
                 coordinator_.cache_main_window_state(capture_window_state());
             }

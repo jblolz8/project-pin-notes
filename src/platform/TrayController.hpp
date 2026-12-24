@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/NoteTypes.hpp"
 #include "platform/Win32Handles.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -21,6 +22,9 @@ inline constexpr UINT kDefaultTrayIconId = 1;
 enum class TrayMenuAction {
     None,
     Open,
+    SetLayerNormal,
+    SetLayerAlwaysOnTop,
+    SetLayerDesktopPinned,
     ToggleRunOnStartup,
     Quit,
 };
@@ -38,6 +42,9 @@ public:
     static constexpr UINT kMenuCmdOpen = 1001;
     static constexpr UINT kMenuCmdToggleRunOnStartup = 1002;
     static constexpr UINT kMenuCmdQuit = 1003;
+    static constexpr UINT kMenuCmdLayerNormal = 1004;
+    static constexpr UINT kMenuCmdLayerTop = 1005;
+    static constexpr UINT kMenuCmdLayerDesktop = 1006;
 
     TrayController() noexcept = default;
     ~TrayController() noexcept;
@@ -60,9 +67,12 @@ public:
     // Re-adds the tray icon after Windows Explorer restarts (TaskbarCreated).
     bool on_taskbar_created();
 
-    // Displays the Tray context menu (Open, Run on Startup, Quit) using the Win32 dismissal idiom.
-    // Safe on null/invalid HWND (returns TrayMenuAction::None).
-    TrayMenuAction show_context_menu(HWND hwnd, bool run_on_startup_checked) const;
+    // Displays the Tray context menu (Open, Window Mode submenu, Run on Startup, Quit) using the
+    // Win32 dismissal idiom. Safe on null/invalid HWND (returns TrayMenuAction::None).
+    TrayMenuAction show_context_menu(
+        HWND hwnd,
+        bool run_on_startup_checked,
+        core::LayerMode current_layer = core::LayerMode::Normal) const;
 
     bool is_active() const noexcept;
     UINT callback_message() const noexcept;
@@ -70,8 +80,10 @@ public:
     // Classifies the LPARAM mouse/context notification delivered to the tray callback message.
     static TrayCallbackResult classify_tray_callback(LPARAM lparam) noexcept;
 
-    // Builds the popup context menu (Open, Run on Startup [checked/unchecked], separator, Quit).
-    static UniqueHMenu build_context_menu(bool run_on_startup_checked);
+    // Builds the popup context menu (Open, Window Mode submenu, Run on Startup, separator, Quit).
+    static UniqueHMenu build_context_menu(
+        bool run_on_startup_checked,
+        core::LayerMode current_layer = core::LayerMode::Normal);
 
     // Maps a TrackPopupMenuEx command ID back to TrayMenuAction.
     static TrayMenuAction action_from_command_id(UINT cmd_id) noexcept;

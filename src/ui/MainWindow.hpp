@@ -46,6 +46,7 @@ struct MainWindowDialogHooks {
     std::function<std::optional<std::wstring>(HWND parent, std::wstring_view current_name)>
         prompt_rename;
     std::function<SHORT(int vk)> get_key_state;
+    std::function<void(HWND hwnd, int cmd_show)> on_show_window;
 };
 
 // Full 3-panel borderless Win98 Main Window (Left Navigation/Search + Middle NotePaneView +
@@ -81,6 +82,10 @@ public:
 
     // Restores or focuses Main Window per PRODUCT_SPEC.md §3.2 (never demotes Desktop-Pinned).
     void restore_or_focus();
+
+    // Applies a LayerMode chosen from the System Tray Window Mode submenu, restoring from
+    // Tray-Resident State or minimized state cleanly and persisting session.ini.
+    void apply_tray_layer_mode(core::LayerMode target);
 
     // Prompts Save/Discard/Cancel if any Opened Note is Dirty, then destroys window cleanly.
     bool request_quit();
@@ -126,6 +131,14 @@ public:
     }
     const RECT& left_list_rect_px() const noexcept { return left_list_px_; }
     const RECT& new_temp_button_rect_px() const noexcept { return btn_new_temp_px_; }
+    int left_panel_width_dip() const noexcept { return left_panel_width_dip_; }
+    int chapters_panel_width_dip() const noexcept { return chapters_panel_width_dip_; }
+    const RECT& left_splitter_hit_rect_px() const noexcept { return left_splitter_hit_px_; }
+    const RECT& chapters_splitter_hit_rect_px() const noexcept { return chapters_splitter_hit_px_; }
+    bool is_dragging_splitter() const noexcept {
+        return dragging_splitter_ != SplitterDragKind::None;
+    }
+    bool wants_splitter_cursor(int x_px, int y_px) const noexcept;
     core::RectPx title_button_rect_px(std::size_t index) const noexcept {
         return (index < caption_buttons_.size()) ? caption_buttons_[index].rect : core::RectPx{};
     }
@@ -145,6 +158,12 @@ private:
         Maximize = 4,
         Close = 5,
         Count = 6,
+    };
+
+    enum class SplitterDragKind {
+        None,
+        Left,
+        Chapters,
     };
 
     struct ListRowHit {
@@ -167,7 +186,7 @@ private:
     void release_back_buffer() noexcept;
     void ensure_dc_render_target() noexcept;
 
-    void recompute_layout(bool defer_children);
+    void recompute_layout(bool defer_children, bool rebuild_view_layout = true);
     void recompute_left_panel_layout(float scale);
     void refresh_filtered_lists();
     void handle_store_event(const core::NoteEvent& ev);
@@ -184,6 +203,9 @@ private:
     void trigger_title_button(TitleButtonId id);
     const ListRowHit* hit_list_row(int x_px, int y_px) const noexcept;
     void update_hover_tooltip(int x_px, int y_px);
+    void update_splitter_drag(int x_px);
+    bool abort_splitter_drag_state() noexcept;
+    void cancel_splitter_drag();
     void navigate_filtered_notes(int delta);
     void focus_active_note() noexcept;
 
@@ -230,10 +252,16 @@ private:
     bool quit_state_cached_ = false;
     bool temp_auto_save_timer_armed_ = false;
     bool left_panel_collapsed_ = false;
+    int left_panel_width_dip_ = core::kDefaultLeftPanelWidthDip;
+    int chapters_panel_width_dip_ = core::kDefaultChaptersPanelWidthDip;
     bool tracking_mouse_leave_ = false;
     int pressed_title_button_ = -1;
     bool pressed_file_btn_ = false;
     bool pressed_new_btn_ = false;
+    SplitterDragKind dragging_splitter_ = SplitterDragKind::None;
+    int splitter_drag_start_x_px_ = 0;
+    int splitter_drag_start_width_dip_ = 0;
+    bool splitter_drag_chapters_was_shown_ = false;
 
     platform::WindowLayerManager layer_manager_{nullptr, false};
     core::SubscriptionId store_sub_id_ = core::kInvalidSubscriptionId;
@@ -247,6 +275,9 @@ private:
     int left_scroll_y_px_ = 0;
     int left_content_height_px_ = 0;
     bool show_left_panel_ = false;
+    bool show_chapters_panel_ = false;
+    RECT left_splitter_hit_px_{};
+    RECT chapters_splitter_hit_px_{};
 
     std::array<ClassicCaptionButtonSpec, static_cast<std::size_t>(TitleButtonId::Count)>
         caption_buttons_{};

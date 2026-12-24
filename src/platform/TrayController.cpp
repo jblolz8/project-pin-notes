@@ -90,12 +90,14 @@ bool TrayController::add_icon() {
     return ok;
 }
 
-TrayMenuAction TrayController::show_context_menu(HWND hwnd, bool run_on_startup_checked) const {
+TrayMenuAction TrayController::show_context_menu(HWND hwnd,
+                                                 bool run_on_startup_checked,
+                                                 core::LayerMode current_layer) const {
     if (hwnd == nullptr || ::IsWindow(hwnd) == FALSE) {
         return TrayMenuAction::None;
     }
 
-    UniqueHMenu menu = build_context_menu(run_on_startup_checked);
+    UniqueHMenu menu = build_context_menu(run_on_startup_checked, current_layer);
     if (!menu) {
         return TrayMenuAction::None;
     }
@@ -136,17 +138,52 @@ TrayCallbackResult TrayController::classify_tray_callback(LPARAM lparam) noexcep
     }
 }
 
-UniqueHMenu TrayController::build_context_menu(bool run_on_startup_checked) {
+UniqueHMenu TrayController::build_context_menu(bool run_on_startup_checked,
+                                               core::LayerMode current_layer) {
     UniqueHMenu menu(::CreatePopupMenu());
-    if (!menu) {
+    UniqueHMenu layer_sub(::CreatePopupMenu());
+    if (!menu || !layer_sub) {
+        return {};
+    }
+
+    if (::AppendMenuW(layer_sub.get(), MF_STRING, kMenuCmdLayerNormal, L"Normal") == FALSE ||
+        ::AppendMenuW(layer_sub.get(), MF_STRING, kMenuCmdLayerTop, L"Always on Top") == FALSE ||
+        ::AppendMenuW(layer_sub.get(), MF_STRING, kMenuCmdLayerDesktop, L"Desktop-Pinned") ==
+            FALSE) {
+        return {};
+    }
+
+    UINT active_cmd = kMenuCmdLayerNormal;
+    switch (current_layer) {
+        case core::LayerMode::Normal:
+            active_cmd = kMenuCmdLayerNormal;
+            break;
+        case core::LayerMode::AlwaysOnTop:
+            active_cmd = kMenuCmdLayerTop;
+            break;
+        case core::LayerMode::DesktopPinned:
+            active_cmd = kMenuCmdLayerDesktop;
+            break;
+    }
+    if (::CheckMenuRadioItem(layer_sub.get(), kMenuCmdLayerNormal, kMenuCmdLayerDesktop, active_cmd,
+                             MF_BYCOMMAND) == FALSE) {
         return {};
     }
 
     const UINT startup_flags =
         MF_STRING | (run_on_startup_checked ? static_cast<UINT>(MF_CHECKED)
                                             : static_cast<UINT>(MF_UNCHECKED));
-    if (::AppendMenuW(menu.get(), MF_STRING, kMenuCmdOpen, L"Open") == FALSE ||
-        ::AppendMenuW(menu.get(), startup_flags, kMenuCmdToggleRunOnStartup, L"Run on Startup") ==
+    if (::AppendMenuW(menu.get(), MF_STRING, kMenuCmdOpen, L"Open") == FALSE) {
+        return {};
+    }
+    if (::AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(layer_sub.get()),
+                      L"Window Mode") == FALSE) {
+        return {};
+    }
+    // Ownership transfers to `menu` only after AppendMenuW succeeds (zero HMENU leak on failure).
+    (void)layer_sub.release();
+
+    if (::AppendMenuW(menu.get(), startup_flags, kMenuCmdToggleRunOnStartup, L"Run on Startup") ==
             FALSE ||
         ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr) == FALSE ||
         ::AppendMenuW(menu.get(), MF_STRING, kMenuCmdQuit, L"Quit") == FALSE) {
@@ -159,6 +196,12 @@ TrayMenuAction TrayController::action_from_command_id(UINT cmd_id) noexcept {
     switch (cmd_id) {
         case kMenuCmdOpen:
             return TrayMenuAction::Open;
+        case kMenuCmdLayerNormal:
+            return TrayMenuAction::SetLayerNormal;
+        case kMenuCmdLayerTop:
+            return TrayMenuAction::SetLayerAlwaysOnTop;
+        case kMenuCmdLayerDesktop:
+            return TrayMenuAction::SetLayerDesktopPinned;
         case kMenuCmdToggleRunOnStartup:
             return TrayMenuAction::ToggleRunOnStartup;
         case kMenuCmdQuit:

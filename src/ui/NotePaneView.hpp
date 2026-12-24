@@ -91,12 +91,15 @@ public:
     void scroll_chapters_by(float delta_dip);
 
     // Computes internal panel geometry and positions NoteEditorHost (via DeferWindowPos if hdwp != null).
+    // When `rebuild_view_layout` is false (e.g., mid-drag splitter mouse moves), defers DirectWrite
+    // `view_layout_` rebuild until the next paint or layout flush.
     HDWP update_layout(const core::NoteStore& store,
                        const core::RectDip& middle_panel_dip,
                        const core::RectDip& chapters_panel_dip,
                        bool show_chapters_panel,
                        float dpi_scale,
-                       HDWP hdwp = nullptr);
+                       HDWP hdwp = nullptr,
+                       bool rebuild_view_layout = true);
 
     // Synchronizes RICHEDIT50W EM_SETRECT margins after an EndDeferWindowPos resize.
     void refresh_editor_margins() noexcept { editor_host_.refresh_formatting_rect(); }

@@ -332,6 +332,7 @@ struct PopOutBuilder {
     bool seen_layer = false;
     bool seen_bounds = false;
     bool seen_collapsed = false;
+    bool seen_chapters_width = false;
 };
 
 std::string_view strip_leading_utf8_boms(std::string_view text) noexcept {
@@ -397,6 +398,16 @@ std::string serialize_manifest(const SessionSnapshot& snapshot) {
 
     out.append("main.left_panel_collapsed=");
     out.append(snapshot.main_window.left_panel_collapsed ? "true" : "false");
+    out.push_back('\n');
+
+    out.append("main.left_panel_width=");
+    out.append(std::to_string(
+        clamp_left_panel_width_dip(snapshot.main_window.left_panel_width_dip)));
+    out.push_back('\n');
+
+    out.append("main.chapters_panel_width=");
+    out.append(std::to_string(
+        clamp_chapters_panel_width_dip(snapshot.main_window.chapters_panel_width_dip)));
     out.push_back('\n');
 
     std::vector<NoteId> temp_ids;
@@ -473,6 +484,12 @@ std::string serialize_manifest(const SessionSnapshot& snapshot) {
         out.append(prefix);
         out.append("chapters_collapsed=");
         out.append(popout.chapters_collapsed ? "true" : "false");
+        out.push_back('\n');
+
+        out.append(prefix);
+        out.append("chapters_panel_width=");
+        out.append(std::to_string(
+            clamp_chapters_panel_width_dip(popout.chapters_panel_width_dip)));
         out.push_back('\n');
     }
 
@@ -551,6 +568,8 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
     bool seen_main_bounds = false;
     bool seen_main_collapsed = false;
     bool seen_main_left_panel_collapsed = false;
+    bool seen_main_left_panel_width = false;
+    bool seen_main_chapters_panel_width = false;
     bool seen_temp_order = false;
     bool seen_opened_order = false;
     bool seen_popout_order = false;
@@ -704,6 +723,43 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
                 return;
             }
             result.snapshot.main_window.left_panel_collapsed = *parsed;
+            return;
+        }
+
+        if (key == "main.left_panel_width") {
+            if (seen_main_left_panel_width) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": duplicate main.left_panel_width ignored");
+                return;
+            }
+            seen_main_left_panel_width = true;
+            const auto parsed = parse_int_strict<int>(val);
+            if (!parsed.has_value() || *parsed <= 0) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": invalid main.left_panel_width \"" +
+                                          std::string(val) + "\"");
+                return;
+            }
+            result.snapshot.main_window.left_panel_width_dip = clamp_left_panel_width_dip(*parsed);
+            return;
+        }
+
+        if (key == "main.chapters_panel_width") {
+            if (seen_main_chapters_panel_width) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": duplicate main.chapters_panel_width ignored");
+                return;
+            }
+            seen_main_chapters_panel_width = true;
+            const auto parsed = parse_int_strict<int>(val);
+            if (!parsed.has_value() || *parsed <= 0) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": invalid main.chapters_panel_width \"" +
+                                          std::string(val) + "\"");
+                return;
+            }
+            result.snapshot.main_window.chapters_panel_width_dip =
+                clamp_chapters_panel_width_dip(*parsed);
             return;
         }
 
@@ -916,7 +972,8 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
                 return;
             }
             const std::string_view field = rest.substr(dot + 1);
-            if (field != "layer" && field != "bounds" && field != "chapters_collapsed") {
+            if (field != "layer" && field != "bounds" && field != "chapters_collapsed" &&
+                field != "chapters_panel_width") {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
                                           ": unknown popout field \"" + std::string(key) + "\"");
                 return;
@@ -977,6 +1034,23 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
                     return;
                 }
                 builder.state.chapters_collapsed = *parsed;
+            } else if (field == "chapters_panel_width") {
+                if (builder.seen_chapters_width) {
+                    result.warnings.push_back(
+                        "Line " + std::to_string(lv.line_no) +
+                        ": duplicate popout chapters_panel_width for note id " +
+                        std::to_string(*id));
+                    return;
+                }
+                builder.seen_chapters_width = true;
+                const auto parsed = parse_int_strict<int>(val);
+                if (!parsed.has_value() || *parsed <= 0) {
+                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                              ": invalid popout chapters_panel_width \"" +
+                                              std::string(val) + "\"");
+                    return;
+                }
+                builder.state.chapters_panel_width_dip = clamp_chapters_panel_width_dip(*parsed);
             }
             return;
         }

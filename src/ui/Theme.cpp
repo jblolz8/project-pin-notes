@@ -20,6 +20,13 @@ void shift_non_empty_rect(core::RectDip& r, float inset) noexcept {
     }
 }
 
+float clamp_panel_width_dip(float width_dip, int min_dip, int max_dip, int default_dip) noexcept {
+    if (!std::isfinite(width_dip)) {
+        return static_cast<float>(default_dip);
+    }
+    return std::clamp(width_dip, static_cast<float>(min_dip), static_cast<float>(max_dip));
+}
+
 }  // namespace
 
 const Theme& default_win98_theme() noexcept {
@@ -50,7 +57,9 @@ core::MainWindowLayout compute_win98_main_layout(core::SizeDip client_dip,
                                                  core::NoteFormat format,
                                                  core::ChaptersVisibility chapters,
                                                  bool maximized,
-                                                 bool left_panel_collapsed) noexcept {
+                                                 bool left_panel_collapsed,
+                                                 float left_panel_width_dip,
+                                                 float chapters_panel_width_dip) noexcept {
     const Win98ChromeMetrics cm = win98_chrome_metrics(maximized);
     const float inset = cm.outer_inset_dip;
     const core::SizeDip inner_dip{
@@ -61,9 +70,14 @@ core::MainWindowLayout compute_win98_main_layout(core::SizeDip client_dip,
     core::LayoutMetrics metrics{};
     metrics.title_bar_height = cm.title_strip_dip + cm.title_gap_dip;
     metrics.splitter_thickness = default_win98_theme().splitter_thickness_dip;
-    if (left_panel_collapsed) {
-        metrics.left_panel_width = 0.0f;
-    }
+    metrics.left_panel_width =
+        left_panel_collapsed
+            ? 0.0f
+            : clamp_panel_width_dip(left_panel_width_dip, core::kMinLeftPanelWidthDip,
+                                    core::kMaxLeftPanelWidthDip, core::kDefaultLeftPanelWidthDip);
+    metrics.chapters_panel_width = clamp_panel_width_dip(
+        chapters_panel_width_dip, core::kMinChaptersPanelWidthDip, core::kMaxChaptersPanelWidthDip,
+        core::kDefaultChaptersPanelWidthDip);
 
     core::MainWindowLayout layout =
         core::compute_main_layout(inner_dip, format, chapters, metrics);
@@ -81,7 +95,8 @@ core::MainWindowLayout compute_win98_main_layout(core::SizeDip client_dip,
 core::PopOutWindowLayout compute_win98_popout_layout(core::SizeDip client_dip,
                                                      core::NoteFormat format,
                                                      core::ChaptersVisibility chapters,
-                                                     bool maximized) noexcept {
+                                                     bool maximized,
+                                                     float chapters_panel_width_dip) noexcept {
     const Win98ChromeMetrics cm = win98_chrome_metrics(maximized);
     const float inset = cm.outer_inset_dip;
     const core::SizeDip inner_dip{
@@ -92,6 +107,9 @@ core::PopOutWindowLayout compute_win98_popout_layout(core::SizeDip client_dip,
     core::LayoutMetrics metrics{};
     metrics.title_bar_height = cm.title_strip_dip + cm.title_gap_dip;
     metrics.splitter_thickness = default_win98_theme().splitter_thickness_dip;
+    metrics.chapters_panel_width = clamp_panel_width_dip(
+        chapters_panel_width_dip, core::kMinChaptersPanelWidthDip, core::kMaxChaptersPanelWidthDip,
+        core::kDefaultChaptersPanelWidthDip);
 
     core::PopOutWindowLayout layout =
         core::compute_popout_layout(inner_dip, format, chapters, metrics);
@@ -131,6 +149,62 @@ RECT to_win_rect(const core::RectDip& r, float dpi_scale) noexcept {
 
 RECT to_win_rect(const core::RectPx& r) noexcept {
     return RECT{r.x, r.y, r.x + r.width, r.y + r.height};
+}
+
+RECT compute_splitter_hit_rect_px(const core::RectDip& splitter_dip,
+                                  float dpi_scale,
+                                  int min_left_px,
+                                  int max_right_px) noexcept {
+    if (splitter_dip.empty() || !std::isfinite(dpi_scale) || dpi_scale <= 0.0f ||
+        max_right_px <= min_left_px) {
+        return RECT{};
+    }
+    const float center_x = splitter_dip.x + splitter_dip.width * 0.5f;
+    const core::RectDip hit_dip{
+        center_x - kSplitterHitWidthDip * 0.5f,
+        splitter_dip.y,
+        kSplitterHitWidthDip,
+        splitter_dip.height,
+    };
+    RECT rc = to_win_rect(hit_dip, dpi_scale);
+    rc.left = std::clamp<LONG>(rc.left, static_cast<LONG>(min_left_px),
+                               static_cast<LONG>(max_right_px));
+    rc.right = std::clamp<LONG>(rc.right, rc.left, static_cast<LONG>(max_right_px));
+    return rc;
+}
+
+int compute_splitter_drag_width_dip(int client_width_px,
+                                    float dpi_scale,
+                                    bool maximized,
+                                    int start_x_px,
+                                    int current_x_px,
+                                    int start_width_dip,
+                                    float sign,
+                                    float other_panel_plus_splitter_dip,
+                                    int min_width_dip,
+                                    int max_width_dip) noexcept {
+    const int lo = std::min(min_width_dip, max_width_dip);
+    const int hi = std::max(min_width_dip, max_width_dip);
+    if (client_width_px <= 0 || !std::isfinite(dpi_scale) || dpi_scale <= 0.0f) {
+        return std::clamp(start_width_dip, lo, hi);
+    }
+    const Win98ChromeMetrics cm = win98_chrome_metrics(maximized);
+    const float inner_w_dip =
+        std::max(0.0f, static_cast<float>(client_width_px) / dpi_scale -
+                           cm.outer_inset_dip * 2.0f);
+    const float split_w = default_win98_theme().splitter_thickness_dip;
+    const float min_mid_w = core::LayoutMetrics{}.min_middle_width;
+    const float other_w =
+        (std::isfinite(other_panel_plus_splitter_dip) && other_panel_plus_splitter_dip > 0.0f)
+            ? other_panel_plus_splitter_dip
+            : 0.0f;
+    const int max_avail =
+        static_cast<int>(std::floor(inner_w_dip - min_mid_w - split_w - other_w));
+    const int max_allowed = std::clamp(max_avail, lo, hi);
+    const float delta_dip = static_cast<float>(current_x_px - start_x_px) / dpi_scale;
+    const int candidate =
+        static_cast<int>(std::lround(static_cast<float>(start_width_dip) + sign * delta_dip));
+    return std::clamp(candidate, lo, max_allowed);
 }
 
 std::array<ClassicCaptionButtonSpec, 6> compute_win98_caption_buttons(
@@ -330,6 +404,33 @@ void draw_classic_window_frame(HDC dc,
     // Classic eXperience11 outer window frame polarity:
     //  outer TL=#D4D0C8, inner TL=#FFFFFF, inner BR=#808080, outer BR=#404040.
     draw_bevel(dc, rc, false, pen_face, pen_hi, pen_sh, pen_frame_dark);
+}
+
+void draw_win98_splitter_grip(HDC dc,
+                              const RECT& rc,
+                              HPEN pen_hi,
+                              HPEN pen_sh) noexcept {
+    if (dc == nullptr || rc.right - rc.left < 2 || rc.bottom - rc.top < 6) {
+        return;
+    }
+    const int cx = static_cast<int>(rc.left) + static_cast<int>(rc.right - rc.left) / 2;
+    const int x_sh = std::max<int>(static_cast<int>(rc.left), cx - 1);
+    const int x_hi = std::min<int>(static_cast<int>(rc.right) - 1, x_sh + 1);
+    const int y0 = static_cast<int>(rc.top) + 2;
+    const int y1 = static_cast<int>(rc.bottom) - 2;
+    if (y1 <= y0) {
+        return;
+    }
+
+    HGDIOBJ old_pen = ::SelectObject(dc, pen_sh);
+    ::MoveToEx(dc, x_sh, y0, nullptr);
+    ::LineTo(dc, x_sh, y1);
+    if (x_hi != x_sh) {
+        ::SelectObject(dc, pen_hi);
+        ::MoveToEx(dc, x_hi, y0, nullptr);
+        ::LineTo(dc, x_hi, y1);
+    }
+    ::SelectObject(dc, old_pen);
 }
 
 void draw_classic_caption_glyph(HDC dc,
