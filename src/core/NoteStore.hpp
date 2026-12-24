@@ -24,6 +24,7 @@ enum class NoteEventKind {
     NoteMetadataChanged,
     NoteSyncChanged,
     NoteReloaded,
+    NoteListReordered,
 };
 
 struct NoteEvent {
@@ -97,6 +98,9 @@ public:
     bool set_lock_mode(NoteId id, NoteLockMode mode);
     // Sets or clears optional display alias (Opened notes only; rejects invalid UTF-8/control chars).
     bool set_display_alias(NoteId id, std::string_view raw_alias);
+    // Moves `id` in-place strictly among records of the same NoteKind (clamps target index to
+    // kind_count - 1; returns false and emits zero events if unknown, <= 1 note, or unchanged).
+    bool reorder_note(NoteId id, std::size_t target_index_within_kind);
     // Replaces note body when lock_mode == NoteLockMode::Unlocked (rejected under ViewOnly/ReadOnly).
     // Validates UTF-8 and strips any leading UTF-8 BOM while preserving has_utf8_bom.
     bool update_body(NoteId id, std::string_view new_bom_free_utf8);

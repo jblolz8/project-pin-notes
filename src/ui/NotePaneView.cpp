@@ -229,6 +229,9 @@ void NotePaneView::bind_note(const core::NoteStore& store, core::NoteId note_id)
 }
 
 void NotePaneView::on_note_store_event(const core::NoteStore& store, const core::NoteEvent& ev) {
+    if (ev.kind == core::NoteEventKind::NoteListReordered) {
+        return;
+    }
     if (ev.note_id != note_id_) {
         return;
     }

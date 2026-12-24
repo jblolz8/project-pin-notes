@@ -7,6 +7,7 @@
 #include "platform/Win32Handles.hpp"
 #include "platform/WindowLayerManager.hpp"
 #include "ui/ClassicInfoTip.hpp"
+#include "ui/NoteListDrag.hpp"
 #include "ui/NotePaneView.hpp"
 #include "ui/SearchBar.hpp"
 #include "ui/Theme.hpp"
@@ -134,6 +135,13 @@ public:
     const std::vector<core::NoteId>& filtered_note_ids() const noexcept {
         return filtered_note_ids_;
     }
+    const std::vector<core::NoteId>& filtered_temp_ids() const noexcept {
+        return filtered_temp_ids_;
+    }
+    const std::vector<core::NoteId>& filtered_opened_ids() const noexcept {
+        return filtered_opened_ids_;
+    }
+    std::optional<RECT> note_row_rect_px(core::NoteId id) const noexcept;
     const RECT& left_list_rect_px() const noexcept { return left_list_px_; }
     const RECT& file_button_rect_px() const noexcept { return btn_file_px_; }
     const RECT& view_button_rect_px() const noexcept { return btn_view_px_; }
@@ -145,6 +153,17 @@ public:
     bool is_dragging_splitter() const noexcept {
         return dragging_splitter_ != SplitterDragKind::None;
     }
+    bool is_dragging_note() const noexcept { return note_drag_.phase == NoteDragPhase::Active; }
+    bool is_note_drag_pending() const noexcept {
+        return note_drag_.phase == NoteDragPhase::Pending;
+    }
+    core::NoteId dragged_note_id() const noexcept { return note_drag_.note_id; }
+    int drag_indicator_y_px() const noexcept { return note_drag_.target.indicator_y_px; }
+    bool is_drag_target_no_op() const noexcept { return note_drag_.target.is_no_op; }
+    std::size_t drag_target_index() const noexcept {
+        return note_drag_.target.target_index_within_kind;
+    }
+    bool is_suppressing_next_rbutton_up() const noexcept { return suppress_next_rbutton_up_; }
     bool wants_splitter_cursor(int x_px, int y_px) const noexcept;
     core::RectPx title_button_rect_px(std::size_t index) const noexcept {
         return (index < caption_buttons_.size()) ? caption_buttons_[index].rect : core::RectPx{};
@@ -179,10 +198,27 @@ private:
         Chapters,
     };
 
+    enum class NoteDragPhase {
+        None,
+        Pending,
+        Active,
+    };
+
+    struct NoteDragState {
+        NoteDragPhase phase = NoteDragPhase::None;
+        core::NoteId note_id = core::kInvalidNoteId;
+        core::NoteKind note_kind = core::NoteKind::Temporary;
+        std::size_t source_index = 0;
+        int start_x_px = 0;
+        int start_y_px = 0;
+        NoteReorderTarget target{};
+    };
+
     struct ListRowHit {
         core::NoteId note_id = core::kInvalidNoteId;
         RECT rect_px{};
         bool is_temp = false;
+        std::size_t index_within_kind = 0;
     };
 
     static LRESULT CALLBACK static_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
@@ -219,6 +255,8 @@ private:
     void update_splitter_drag(int x_px);
     bool abort_splitter_drag_state() noexcept;
     void cancel_splitter_drag();
+    void update_note_drag_target(int pointer_y_px);
+    void cancel_note_drag() noexcept;
     void navigate_filtered_notes(int delta);
     void focus_active_note() noexcept;
 
@@ -277,6 +315,8 @@ private:
     int splitter_drag_start_x_px_ = 0;
     int splitter_drag_start_width_dip_ = 0;
     bool splitter_drag_chapters_was_shown_ = false;
+    NoteDragState note_drag_{};
+    bool suppress_next_rbutton_up_ = false;
 
     platform::WindowLayerManager layer_manager_{nullptr, false};
     core::SubscriptionId store_sub_id_ = core::kInvalidSubscriptionId;

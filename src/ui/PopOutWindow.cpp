@@ -459,6 +459,9 @@ void PopOutWindow::update_window_title() noexcept {
 }
 
 void PopOutWindow::handle_store_event(const core::NoteEvent& ev) {
+    if (ev.kind == core::NoteEventKind::NoteListReordered) {
+        return;
+    }
     DispatchGuard guard(*this);
     if (ev.note_id != note_id_) {
         return;

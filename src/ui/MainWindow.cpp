@@ -30,6 +30,18 @@ constexpr float kSearchBarHeightDip = 26.0f;
 constexpr float kListSectionHeaderDip = 24.0f;
 constexpr float kListRowHeightDip = 22.0f;
 
+struct LeftListMetrics {
+    int sec_h = 18;
+    int row_h = 18;
+};
+
+LeftListMetrics compute_left_list_metrics(float scale) noexcept {
+    return LeftListMetrics{
+        std::max(18, dip_to_px(kListSectionHeaderDip, scale)),
+        std::max(18, dip_to_px(kListRowHeightDip, scale)),
+    };
+}
+
 // Menu command IDs.
 constexpr UINT kCmdFileNewTemp = 2001;
 constexpr UINT kCmdFileOpen = 2002;
@@ -172,6 +184,8 @@ bool MainWindow::create(HINSTANCE instance,
         core::clamp_chapters_panel_width_dip(saved.chapters_panel_width_dip);
     dragging_splitter_ = SplitterDragKind::None;
     splitter_drag_chapters_was_shown_ = false;
+    note_drag_ = NoteDragState{};
+    suppress_next_rbutton_up_ = false;
     const int init_w = std::max(kMinWindowWidthDip, saved.bounds.width);
     const int init_h = std::max(kMinWindowHeightDip, saved.bounds.height);
     const int init_x = saved.bounds.x;
@@ -206,6 +220,7 @@ bool MainWindow::create(HINSTANCE instance,
     }
     SearchBarCallbacks search_cbs{};
     search_cbs.on_query_changed = [this](std::string query_utf8) {
+        cancel_note_drag();
         info_tip_.hide();
         search_query_utf8_ = std::move(query_utf8);
         left_scroll_y_px_ = 0;
@@ -305,6 +320,8 @@ void MainWindow::destroy() noexcept {
         store_sub_id_ = core::kInvalidSubscriptionId;
     }
     commit_inline_rename(false);
+    suppress_next_rbutton_up_ = false;
+    cancel_note_drag();
     abort_splitter_drag_state();
     info_tip_.destroy();
     tracking_mouse_leave_ = false;
@@ -528,6 +545,7 @@ void MainWindow::recompute_layout(bool defer_children, bool rebuild_view_layout)
         left_list_px_ = RECT{inner.left, std::min<LONG>(inner.bottom, search_well_px_.bottom + sp_pad),
                              inner.right, inner.bottom};
     } else {
+        cancel_note_drag();
         if (rename_edit_ != nullptr) {
             commit_inline_rename(true);
         }
@@ -569,8 +587,9 @@ void MainWindow::recompute_left_panel_layout(float scale) {
         return;
     }
 
-    const int sec_h = std::max(18, dip_to_px(kListSectionHeaderDip, scale));
-    const int row_h = std::max(18, dip_to_px(kListRowHeightDip, scale));
+    const LeftListMetrics metrics = compute_left_list_metrics(scale);
+    const int sec_h = metrics.sec_h;
+    const int row_h = metrics.row_h;
     const std::size_t temp_slots = std::max<std::size_t>(1u, filtered_temp_ids_.size());
     const std::size_t opened_slots = std::max<std::size_t>(1u, filtered_opened_ids_.size());
 
@@ -599,11 +618,12 @@ void MainWindow::recompute_left_panel_layout(float scale) {
             y += row_h;
             return;
         }
-        for (core::NoteId id : ids) {
+        for (std::size_t idx = 0; idx < ids.size(); ++idx) {
+            const core::NoteId id = ids[idx];
             const RECT rrc{left_list_px_.left, y, left_list_px_.right, y + row_h};
             RECT clipped{};
             if (::IntersectRect(&clipped, &rrc, &left_list_px_) != FALSE) {
-                list_row_hits_.push_back(ListRowHit{id, clipped, is_temp});
+                list_row_hits_.push_back(ListRowHit{id, clipped, is_temp, idx});
             }
             y += row_h;
         }
@@ -643,6 +663,27 @@ void MainWindow::refresh_filtered_lists() {
 }
 
 void MainWindow::handle_store_event(const core::NoteEvent& ev) {
+    if (ev.kind == core::NoteEventKind::NoteListReordered) {
+        if (note_drag_.phase != NoteDragPhase::None) {
+            cancel_note_drag();
+        }
+        if (rename_edit_ != nullptr || renaming_note_id_ != core::kInvalidNoteId) {
+            commit_inline_rename(false);
+        }
+        info_tip_.hide();
+        refresh_filtered_lists();
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, &left_list_px_, FALSE);
+        }
+        return;
+    }
+    if (note_drag_.phase != NoteDragPhase::None &&
+        (ev.kind == core::NoteEventKind::NoteAdded ||
+         ev.kind == core::NoteEventKind::NoteDeleted ||
+         ev.kind == core::NoteEventKind::NoteClosed ||
+         ev.kind == core::NoteEventKind::NoteMetadataChanged)) {
+        cancel_note_drag();
+    }
     if (ev.kind != core::NoteEventKind::NoteContentChanged || !search_query_utf8_.empty()) {
         info_tip_.hide();
     }
@@ -778,6 +819,7 @@ void MainWindow::apply_tray_layer_mode(core::LayerMode target) {
             return;
     }
 
+    cancel_note_drag();
     cancel_splitter_drag();
     info_tip_.hide();
     commit_inline_rename(true);
@@ -830,6 +872,7 @@ void MainWindow::apply_tray_layer_mode(core::LayerMode target) {
 }
 
 bool MainWindow::request_quit() {
+    cancel_note_drag();
     cancel_splitter_drag();
     commit_inline_rename(true);
 
@@ -937,6 +980,9 @@ core::MainWindowState MainWindow::capture_window_state() const noexcept {
 void MainWindow::set_left_panel_collapsed(bool collapsed) {
     if (left_panel_collapsed_ == collapsed) {
         return;
+    }
+    if (collapsed) {
+        cancel_note_drag();
     }
     if (dragging_splitter_ == SplitterDragKind::Left) {
         cancel_splitter_drag();
@@ -1088,8 +1134,9 @@ void MainWindow::paint_left_panel(HDC dc,
         ::IntersectClipRect(dc, left_list_px_.left, left_list_px_.top, left_list_px_.right,
                             left_list_px_.bottom);
 
-        const int sec_h = std::max(18, dip_to_px(kListSectionHeaderDip, scale));
-        const int row_h = std::max(18, dip_to_px(kListRowHeightDip, scale));
+        const LeftListMetrics metrics = compute_left_list_metrics(scale);
+        const int sec_h = metrics.sec_h;
+        const int row_h = metrics.row_h;
         const int pad_x = dip_to_px(6.0f, scale);
 
         // Section 1: Temporary Notes header + "+ New" button (drawn only if visible).
@@ -1144,10 +1191,21 @@ void MainWindow::paint_left_panel(HDC dc,
                 }
                 const RECT rrc{left_list_px_.left, ry, left_list_px_.right, ry + row_h};
                 const bool selected = (rec->id == coordinator_.active_note_id());
+                const bool is_dragged_row =
+                    (note_drag_.phase == NoteDragPhase::Active && rec->id == note_drag_.note_id);
                 const COLORREF primary_ink = selected ? pal.selection_text : pal.text_primary;
                 const COLORREF secondary_ink = selected ? pal.selection_text : pal.text_muted;
                 if (selected) {
                     ::FillRect(dc, &rrc, brush_sel_bg_.get());
+                } else if (is_dragged_row) {
+                    ::FillRect(dc, &rrc, brush_chrome_.get());
+                }
+                if (is_dragged_row && rrc.right > rrc.left + 2 && rrc.bottom > rrc.top + 2) {
+                    HGDIOBJ old_pen = ::SelectObject(dc, selected ? pen_hi_.get() : pen_sh_.get());
+                    HGDIOBJ old_brush = ::SelectObject(dc, ::GetStockObject(NULL_BRUSH));
+                    ::Rectangle(dc, rrc.left + 1, rrc.top, rrc.right - 1, rrc.bottom);
+                    ::SelectObject(dc, old_brush);
+                    ::SelectObject(dc, old_pen);
                 }
 
                 RECT trc = rrc;
@@ -1193,6 +1251,22 @@ void MainWindow::paint_left_panel(HDC dc,
         }
 
         draw_note_rows(filtered_opened_ids_, open_hdr_px_.top + sec_h, false);
+
+        if (note_drag_.phase == NoteDragPhase::Active && !note_drag_.target.is_no_op &&
+            left_list_px_.right - left_list_px_.left >= 8 &&
+            left_list_px_.bottom - left_list_px_.top >= 4) {
+            const int cy = std::clamp<int>(note_drag_.target.indicator_y_px,
+                                           static_cast<int>(left_list_px_.top) + 2,
+                                           static_cast<int>(left_list_px_.bottom) - 2);
+            const int x0 = static_cast<int>(left_list_px_.left) + 2;
+            const int x1 = static_cast<int>(left_list_px_.right) - 2;
+            const RECT bar_rc{x0, cy - 1, x1, cy + 1};
+            const RECT tick_l{x0, cy - 2, x0 + 2, cy + 2};
+            const RECT tick_r{x1 - 2, cy - 2, x1, cy + 2};
+            ::FillRect(dc, &bar_rc, brush_sel_bg_.get());
+            ::FillRect(dc, &tick_l, brush_sel_bg_.get());
+            ::FillRect(dc, &tick_r, brush_sel_bg_.get());
+        }
 
         ::RestoreDC(dc, saved_dc);
     }
@@ -1317,6 +1391,15 @@ const MainWindow::ListRowHit* MainWindow::hit_list_row(int x_px, int y_px) const
     return nullptr;
 }
 
+std::optional<RECT> MainWindow::note_row_rect_px(core::NoteId id) const noexcept {
+    for (const ListRowHit& row : list_row_hits_) {
+        if (row.note_id == id) {
+            return row.rect_px;
+        }
+    }
+    return std::nullopt;
+}
+
 bool MainWindow::wants_splitter_cursor(int x_px, int y_px) const noexcept {
     return (show_left_panel_ && pt_in_rect(left_splitter_hit_px_, x_px, y_px)) ||
            (show_chapters_panel_ && pt_in_rect(chapters_splitter_hit_px_, x_px, y_px));
@@ -1394,6 +1477,34 @@ void MainWindow::cancel_splitter_drag() {
     if (hwnd_ != nullptr) {
         recompute_layout(true);
         ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::update_note_drag_target(int pointer_y_px) {
+    if (note_drag_.phase == NoteDragPhase::None || hwnd_ == nullptr) {
+        return;
+    }
+    const LeftListMetrics metrics = compute_left_list_metrics(get_window_dpi_scale(hwnd_));
+    const bool is_temp = (note_drag_.note_kind == core::NoteKind::Temporary);
+    const std::size_t row_count =
+        is_temp ? filtered_temp_ids_.size() : filtered_opened_ids_.size();
+    const int start_y = is_temp ? (static_cast<int>(temp_hdr_px_.top) + metrics.sec_h)
+                                : (static_cast<int>(open_hdr_px_.top) + metrics.sec_h);
+    note_drag_.target = compute_uniform_note_reorder_target(
+        pointer_y_px, start_y, row_count, metrics.row_h, note_drag_.source_index);
+}
+
+void MainWindow::cancel_note_drag() noexcept {
+    if (note_drag_.phase == NoteDragPhase::None) {
+        return;
+    }
+    const bool was_active = (note_drag_.phase == NoteDragPhase::Active);
+    note_drag_ = NoteDragState{};
+    if (was_active && hwnd_ != nullptr && ::GetCapture() == hwnd_) {
+        ::ReleaseCapture();
+    }
+    if (was_active && hwnd_ != nullptr && !is_empty_rect(left_list_px_)) {
+        ::InvalidateRect(hwnd_, &left_list_px_, FALSE);
     }
 }
 
@@ -1668,6 +1779,7 @@ bool MainWindow::action_set_note_lock_mode(core::NoteId id, core::NoteLockMode t
 }
 
 void MainWindow::action_set_display_name(core::NoteId id) {
+    cancel_note_drag();
     const core::NoteRecord* rec = coordinator_.store().find(id);
     if (rec == nullptr || rec->kind != core::NoteKind::Opened) {
         return;
@@ -1821,6 +1933,7 @@ LRESULT CALLBACK MainWindow::rename_edit_subclass_proc(HWND hwnd,
 }
 
 void MainWindow::begin_inline_rename(core::NoteId note_id) {
+    cancel_note_drag();
     const core::NoteRecord* rec = coordinator_.store().find(note_id);
     if (rec == nullptr || rec->kind != core::NoteKind::Temporary) {
         return;
@@ -1846,6 +1959,7 @@ void MainWindow::begin_inline_rename(core::NoteId note_id) {
 void MainWindow::launch_inline_edit(core::NoteId note_id,
                                     std::wstring_view initial_text,
                                     bool is_display_alias) {
+    cancel_note_drag();
     commit_inline_rename(false);
     if (!show_left_panel_ || is_empty_rect(left_list_px_)) {
         return;
@@ -1971,9 +2085,15 @@ bool MainWindow::translate_shortcut_message(const MSG& msg) {
     if (msg.hwnd != hwnd_ && ::IsChild(hwnd_, msg.hwnd) == FALSE) {
         return false;
     }
-    if (msg.wParam == VK_ESCAPE && dragging_splitter_ != SplitterDragKind::None) {
-        cancel_splitter_drag();
-        return true;
+    if (msg.wParam == VK_ESCAPE) {
+        if (dragging_splitter_ != SplitterDragKind::None) {
+            cancel_splitter_drag();
+            return true;
+        }
+        if (note_drag_.phase != NoteDragPhase::None) {
+            cancel_note_drag();
+            return true;
+        }
     }
     auto query_key = [&](int vk) -> SHORT {
         return dialog_hooks_.get_key_state ? dialog_hooks_.get_key_state(vk) : ::GetKeyState(vk);
@@ -2255,6 +2375,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             if (lparam == 0) {
                 return 0;
             }
+            cancel_note_drag();
             abort_splitter_drag_state();
             info_tip_.hide();
             const UINT new_dpi = HIWORD(wparam);
@@ -2329,6 +2450,8 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case WM_ACTIVATE:
             active_ = (LOWORD(wparam) != WA_INACTIVE);
             if (!active_) {
+                suppress_next_rbutton_up_ = false;
+                cancel_note_drag();
                 info_tip_.hide();
                 (void)coordinator_.flush_pending_temp_saves();
             }
@@ -2356,15 +2479,22 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             break;
 
         case WM_KEYDOWN:
-            if (wparam == VK_ESCAPE && dragging_splitter_ != SplitterDragKind::None) {
-                cancel_splitter_drag();
-                return 0;
+            if (wparam == VK_ESCAPE) {
+                if (dragging_splitter_ != SplitterDragKind::None) {
+                    cancel_splitter_drag();
+                    return 0;
+                }
+                if (note_drag_.phase != NoteDragPhase::None) {
+                    cancel_note_drag();
+                    return 0;
+                }
             }
             break;
 
         case WM_LBUTTONDBLCLK: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            cancel_note_drag();
             info_tip_.hide();
             if (show_left_panel_ && pt_in_rect(left_splitter_hit_px_, x, y)) {
                 commit_inline_rename(true);
@@ -2394,6 +2524,10 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case WM_LBUTTONDOWN: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            const bool was_renaming =
+                (rename_edit_ != nullptr || renaming_note_id_ != core::kInvalidNoteId);
+            suppress_next_rbutton_up_ = false;
+            cancel_note_drag();
             info_tip_.hide();
             commit_inline_rename(true);
 
@@ -2442,7 +2576,26 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 return 0;
             }
             if (const ListRowHit* row = hit_list_row(x, y); row != nullptr) {
-                select_note(row->note_id);
+                const ListRowHit hit = *row;
+                if (hit.note_id != coordinator_.active_note_id() ||
+                    note_pane_.note_id() != hit.note_id) {
+                    select_note(hit.note_id);
+                }
+                const std::vector<core::NoteId>& section_ids =
+                    hit.is_temp ? filtered_temp_ids_ : filtered_opened_ids_;
+                if (!was_renaming && search_query_utf8_.empty() && rename_edit_ == nullptr &&
+                    renaming_note_id_ == core::kInvalidNoteId && section_ids.size() > 1u &&
+                    hit.index_within_kind < section_ids.size() &&
+                    section_ids[hit.index_within_kind] == hit.note_id) {
+                    note_drag_ = NoteDragState{};
+                    note_drag_.phase = NoteDragPhase::Pending;
+                    note_drag_.note_id = hit.note_id;
+                    note_drag_.note_kind =
+                        hit.is_temp ? core::NoteKind::Temporary : core::NoteKind::Opened;
+                    note_drag_.source_index = hit.index_within_kind;
+                    note_drag_.start_x_px = x;
+                    note_drag_.start_y_px = y;
+                }
                 return 0;
             }
             if (note_pane_.handle_lbutton_down(coordinator_.store(), x, y)) {
@@ -2453,7 +2606,17 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         }
 
         case WM_RBUTTONDOWN:
+            suppress_next_rbutton_up_ = (note_drag_.phase == NoteDragPhase::Active);
+            cancel_note_drag();
+            info_tip_.hide();
+            break;
+
+        case WM_NCRBUTTONUP:
+            suppress_next_rbutton_up_ = false;
+            break;
+
         case WM_MBUTTONDOWN:
+            cancel_note_drag();
             info_tip_.hide();
             break;
 
@@ -2473,6 +2636,38 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 info_tip_.hide();
                 update_splitter_drag(x);
                 return 0;
+            }
+            if (note_drag_.phase != NoteDragPhase::None) {
+                if ((wparam & MK_LBUTTON) == 0 || !search_query_utf8_.empty() ||
+                    rename_edit_ != nullptr || renaming_note_id_ != core::kInvalidNoteId) {
+                    cancel_note_drag();
+                } else if (note_drag_.phase == NoteDragPhase::Pending) {
+                    const int cx_drag = (std::max)(4, ::GetSystemMetrics(SM_CXDRAG));
+                    const int cy_drag = (std::max)(4, ::GetSystemMetrics(SM_CYDRAG));
+                    if (exceeds_drag_threshold(note_drag_.start_x_px, note_drag_.start_y_px, x, y,
+                                               cx_drag, cy_drag)) {
+                        note_drag_.phase = NoteDragPhase::Active;
+                        ::SetCapture(hwnd);
+                        info_tip_.hide();
+                        update_note_drag_target(y);
+                        if (!is_empty_rect(left_list_px_)) {
+                            ::InvalidateRect(hwnd, &left_list_px_, FALSE);
+                        }
+                        return 0;
+                    }
+                } else if (note_drag_.phase == NoteDragPhase::Active) {
+                    info_tip_.hide();
+                    const NoteReorderTarget prev = note_drag_.target;
+                    update_note_drag_target(y);
+                    if ((note_drag_.target.indicator_y_px != prev.indicator_y_px ||
+                         note_drag_.target.is_no_op != prev.is_no_op ||
+                         note_drag_.target.target_index_within_kind !=
+                             prev.target_index_within_kind) &&
+                        !is_empty_rect(left_list_px_)) {
+                        ::InvalidateRect(hwnd, &left_list_px_, FALSE);
+                    }
+                    return 0;
+                }
             }
             if (note_pane_.handle_mouse_move(coordinator_.store(), x, y)) {
                 info_tip_.hide();
@@ -2555,6 +2750,27 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 }
                 return 0;
             }
+            if (note_drag_.phase == NoteDragPhase::Pending) {
+                note_drag_ = NoteDragState{};
+                return 0;
+            }
+            if (note_drag_.phase == NoteDragPhase::Active) {
+                update_note_drag_target(y);
+                const core::NoteId dragged_id = note_drag_.note_id;
+                const NoteReorderTarget final_target = note_drag_.target;
+                note_drag_ = NoteDragState{};
+                if (::GetCapture() == hwnd) {
+                    ::ReleaseCapture();
+                }
+                if (!final_target.is_no_op && search_query_utf8_.empty() &&
+                    coordinator_.store().reorder_note(dragged_id,
+                                                      final_target.target_index_within_kind)) {
+                    (void)coordinator_.save_session_manifest();
+                } else if (!is_empty_rect(left_list_px_)) {
+                    ::InvalidateRect(hwnd, &left_list_px_, FALSE);
+                }
+                return 0;
+            }
             if (note_pane_.handle_lbutton_up(coordinator_.store(), x, y)) {
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
@@ -2563,6 +2779,10 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         }
 
         case WM_RBUTTONUP: {
+            if (suppress_next_rbutton_up_) {
+                suppress_next_rbutton_up_ = false;
+                return 0;
+            }
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
             info_tip_.hide();
@@ -2592,6 +2812,9 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 const int step = dip_to_px(36.0f, scale);
                 left_scroll_y_px_ -= (delta / WHEEL_DELTA) * step;
                 recompute_left_panel_layout(scale);
+                if (note_drag_.phase == NoteDragPhase::Active) {
+                    update_note_drag_target(pt.y);
+                }
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -2606,6 +2829,9 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             info_tip_.hide();
             if (dragging_splitter_ != SplitterDragKind::None) {
                 cancel_splitter_drag();
+            }
+            if (note_drag_.phase != NoteDragPhase::None) {
+                cancel_note_drag();
             }
             pressed_title_button_ = -1;
             pressed_file_btn_ = false;
@@ -2628,6 +2854,8 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         }
 
         case WM_DESTROY:
+            suppress_next_rbutton_up_ = false;
+            cancel_note_drag();
             abort_splitter_drag_state();
             if (!quit_state_cached_) {
                 coordinator_.cache_main_window_state(capture_window_state());

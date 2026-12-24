@@ -220,4 +220,60 @@ inline bool write_file_bytes(const std::wstring& path, std::string_view data) no
     return true;
 }
 
+inline LPARAM pack_client_lparam(int x, int y) noexcept {
+    return MAKELPARAM(static_cast<WORD>(static_cast<short>(x)),
+                      static_cast<WORD>(static_cast<short>(y)));
+}
+
+// Non-copyable top-down 32-bpp BI_RGB offscreen DIB for deterministic headless paint tests.
+struct OffscreenDib {
+    int w = 0;
+    int h = 0;
+    platform::UniqueMemoryDc dc{};
+    platform::UniqueGdiObject<HBITMAP> bmp{};
+    HGDIOBJ old_bmp = nullptr;
+    std::uint32_t* pixels = nullptr;
+
+    OffscreenDib(int width, int height) noexcept : w(width), h(height) {
+        dc.reset(::CreateCompatibleDC(nullptr));
+        if (!dc || w <= 0 || h <= 0) {
+            return;
+        }
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        bmp.reset(::CreateDIBSection(dc.get(), &bmi, DIB_RGB_COLORS, &bits, nullptr, 0));
+        if (!bmp || bits == nullptr) {
+            return;
+        }
+        pixels = static_cast<std::uint32_t*>(bits);
+        old_bmp = ::SelectObject(dc.get(), bmp.get());
+    }
+
+    ~OffscreenDib() noexcept {
+        if (dc && old_bmp != nullptr) {
+            ::SelectObject(dc.get(), old_bmp);
+        }
+    }
+
+    OffscreenDib(const OffscreenDib&) = delete;
+    OffscreenDib& operator=(const OffscreenDib&) = delete;
+    OffscreenDib(OffscreenDib&&) = delete;
+    OffscreenDib& operator=(OffscreenDib&&) = delete;
+
+    bool valid() const noexcept { return dc && bmp && pixels != nullptr && old_bmp != nullptr; }
+
+    std::uint32_t rgb_at(int x, int y) const noexcept {
+        const std::size_t idx =
+            static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+            static_cast<std::size_t>(x);
+        return pixels[idx] & 0x00FFFFFFu;
+    }
+};
+
 }  // namespace pin_notes::test_platform

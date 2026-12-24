@@ -347,6 +347,51 @@ bool NoteStore::set_display_alias(NoteId id, std::string_view raw_alias) {
     return true;
 }
 
+bool NoteStore::reorder_note(NoteId id, std::size_t target_index_within_kind) {
+    const NoteRecord* found = find(id);
+    if (found == nullptr) {
+        return false;
+    }
+    const NoteKind kind = found->kind;
+
+    std::vector<std::size_t> kind_positions;
+    kind_positions.reserve(notes_.size());
+    std::size_t current_kind_idx = 0;
+    for (std::size_t i = 0; i < notes_.size(); ++i) {
+        if (notes_[i].kind == kind) {
+            if (notes_[i].id == id) {
+                current_kind_idx = kind_positions.size();
+            }
+            kind_positions.push_back(i);
+        }
+    }
+
+    if (kind_positions.size() <= 1u) {
+        return false;
+    }
+
+    const std::size_t clamped_target =
+        std::min(target_index_within_kind, kind_positions.size() - 1u);
+    if (clamped_target == current_kind_idx) {
+        return false;
+    }
+
+    NoteRecord moved = std::move(notes_[kind_positions[current_kind_idx]]);
+    if (current_kind_idx < clamped_target) {
+        for (std::size_t k = current_kind_idx; k < clamped_target; ++k) {
+            notes_[kind_positions[k]] = std::move(notes_[kind_positions[k + 1u]]);
+        }
+    } else {
+        for (std::size_t k = current_kind_idx; k > clamped_target; --k) {
+            notes_[kind_positions[k]] = std::move(notes_[kind_positions[k - 1u]]);
+        }
+    }
+    notes_[kind_positions[clamped_target]] = std::move(moved);
+
+    emit(NoteEvent{NoteEventKind::NoteListReordered, id});
+    return true;
+}
+
 bool NoteStore::update_body(NoteId id, std::string_view new_bom_free_utf8) {
     NoteRecord* rec = find_mutable(id);
     if (rec == nullptr || rec->lock_mode != NoteLockMode::Unlocked ||
