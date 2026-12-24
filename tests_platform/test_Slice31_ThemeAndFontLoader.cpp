@@ -62,19 +62,21 @@ bool near_float(float a, float b, float eps = 0.002f) noexcept {
 TEST(Slice31_Theme, DefaultWin98PaletteOpaqueD2DColorsTypographyAndCopyConstants) {
     const Theme& theme = default_win98_theme();
 
-    // 100% opaque Win98 palette tokens.
+    // 100% opaque eXperience11 Windows Classic palette tokens.
     CHECK_EQ(theme.window_opacity, 1.0f);
     CHECK_EQ(theme.palette.chrome_face, RGB(212, 208, 200));
-    CHECK_EQ(theme.palette.title_active_left, RGB(0, 0, 128));
-    CHECK_EQ(theme.palette.title_active_right, RGB(16, 132, 208));
+    CHECK_EQ(theme.palette.title_active_left, RGB(10, 36, 106));
+    CHECK_EQ(theme.palette.title_active_right, RGB(166, 202, 240));
     CHECK_EQ(theme.palette.title_inactive_left, RGB(128, 128, 128));
-    CHECK_EQ(theme.palette.title_inactive_right, RGB(181, 181, 181));
+    CHECK_EQ(theme.palette.title_inactive_right, RGB(192, 192, 192));
     CHECK_EQ(theme.palette.highlight, RGB(255, 255, 255));
     CHECK_EQ(theme.palette.shadow, RGB(128, 128, 128));
     CHECK_EQ(theme.palette.dark_shadow, RGB(0, 0, 0));
+    CHECK_EQ(theme.palette.frame_outer_shadow, RGB(64, 64, 64));
     CHECK_EQ(theme.palette.surface, RGB(255, 255, 255));
     CHECK_EQ(theme.palette.text_primary, RGB(0, 0, 0));
     CHECK_EQ(theme.palette.title_text, RGB(255, 255, 255));
+    CHECK_EQ(theme.palette.title_inactive_text, RGB(212, 208, 200));
 
     // to_d2d_color always emits 100% opaque (a = 1.0f).
     const D2D1_COLOR_F chrome_d2d = to_d2d_color(theme.palette.chrome_face);
@@ -111,27 +113,29 @@ TEST(Slice31_Theme, DefaultWin98PaletteOpaqueD2DColorsTypographyAndCopyConstants
 }
 
 TEST(Slice31_Theme, Win98ChromeMetricsAndMainAndPopOutLayouts) {
-    // Restored vs Maximized chrome metrics.
+    // Restored vs Maximized eXperience11 Classic chrome metrics.
     const Win98ChromeMetrics restored = win98_chrome_metrics(false);
-    CHECK_EQ(restored.outer_inset_dip, 5.0f);
-    CHECK_EQ(restored.title_strip_dip, 22.0f);
-    CHECK_EQ(restored.title_gap_dip, 2.0f);
-    CHECK_EQ(restored.caption_height_dip, 27);
+    CHECK_EQ(restored.outer_inset_dip, 4.0f);
+    CHECK_EQ(restored.title_strip_dip, 18.0f);
+    CHECK_EQ(restored.title_gap_dip, 1.0f);
+    CHECK_EQ(restored.button_pad_dip, 2.0f);
+    CHECK_EQ(restored.caption_height_dip, 22);
 
     const Win98ChromeMetrics maximized = win98_chrome_metrics(true);
     CHECK_EQ(maximized.outer_inset_dip, 0.0f);
-    CHECK_EQ(maximized.title_strip_dip, 22.0f);
-    CHECK_EQ(maximized.title_gap_dip, 2.0f);
-    CHECK_EQ(maximized.caption_height_dip, 22);
+    CHECK_EQ(maximized.title_strip_dip, 18.0f);
+    CHECK_EQ(maximized.title_gap_dip, 1.0f);
+    CHECK_EQ(maximized.button_pad_dip, 2.0f);
+    CHECK_EQ(maximized.caption_height_dip, 18);
 
     const SizeDip window_dip{1000.0f, 640.0f};
 
-    // Main layout: .md Expanded (restored) -> inset 5, all 3 panels shown.
+    // Main layout: .md Expanded (restored) -> inset 4, all 3 panels shown.
     const MainWindowLayout main_md_exp = compute_win98_main_layout(
         window_dip, NoteFormat::Markdown, ChaptersVisibility::Expanded, false);
-    CHECK_EQ(main_md_exp.title_bar.x, 5.0f);
-    CHECK_EQ(main_md_exp.title_bar.y, 5.0f);
-    CHECK_EQ(main_md_exp.title_bar.height, 22.0f);
+    CHECK_EQ(main_md_exp.title_bar.x, 4.0f);
+    CHECK_EQ(main_md_exp.title_bar.y, 4.0f);
+    CHECK_EQ(main_md_exp.title_bar.height, 18.0f);
     CHECK(main_md_exp.show_left_panel);
     CHECK(main_md_exp.show_chapters_panel);
     CHECK(!main_md_exp.chapters_panel.empty());
@@ -162,9 +166,9 @@ TEST(Slice31_Theme, Win98ChromeMetricsAndMainAndPopOutLayouts) {
     // Pop-Out layout: .md Expanded (restored vs maximized), .md Collapsed, .txt Expanded.
     const PopOutWindowLayout pop_md_exp = compute_win98_popout_layout(
         SizeDip{760.0f, 520.0f}, NoteFormat::Markdown, ChaptersVisibility::Expanded, false);
-    CHECK_EQ(pop_md_exp.title_bar.x, 5.0f);
-    CHECK_EQ(pop_md_exp.title_bar.y, 5.0f);
-    CHECK_EQ(pop_md_exp.title_bar.height, 22.0f);
+    CHECK_EQ(pop_md_exp.title_bar.x, 4.0f);
+    CHECK_EQ(pop_md_exp.title_bar.y, 4.0f);
+    CHECK_EQ(pop_md_exp.title_bar.height, 18.0f);
     CHECK(pop_md_exp.show_chapters_panel);
     CHECK(!pop_md_exp.chapters_panel.empty());
 

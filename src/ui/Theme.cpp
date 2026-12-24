@@ -33,9 +33,9 @@ D2D1_COLOR_F to_d2d_color(COLORREF color) noexcept {
 
 Win98ChromeMetrics win98_chrome_metrics(bool maximized) noexcept {
     Win98ChromeMetrics m{};
-    m.outer_inset_dip = maximized ? 0.0f : 5.0f;
-    m.title_strip_dip = 22.0f;
-    m.title_gap_dip = 2.0f;
+    m.outer_inset_dip = maximized ? 0.0f : 4.0f;
+    m.title_strip_dip = 18.0f;
+    m.title_gap_dip = 1.0f;
     m.button_pad_dip = 2.0f;
     m.caption_height_dip = static_cast<int>(std::lround(m.outer_inset_dip + m.title_strip_dip));
     return m;
@@ -124,6 +124,84 @@ RECT to_win_rect(const core::RectPx& r) noexcept {
     return RECT{r.x, r.y, r.x + r.width, r.y + r.height};
 }
 
+std::array<ClassicCaptionButtonSpec, 6> compute_win98_caption_buttons(
+    const core::RectDip& title_bar_dip,
+    core::SizePx client_px,
+    float dpi_scale,
+    bool maximized,
+    int resize_border_dip,
+    core::LayerMode requested_layer) noexcept {
+    std::array<ClassicCaptionButtonSpec, 6> buttons{};
+    const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
+    const Win98ChromeMetrics cm = win98_chrome_metrics(maximized);
+
+    const RECT title_rc = to_win_rect(title_bar_dip, scale);
+    const int title_top = static_cast<int>(title_rc.top);
+    const int title_bottom = static_cast<int>(title_rc.bottom);
+    const int title_h = std::max(0, title_bottom - title_top);
+    const int pad = std::max(1, dip_to_px(cm.button_pad_dip, scale));
+    const int btn_h = std::max(10, std::min(title_h - 2, dip_to_px(14.0f, scale)));
+    const int sys_w = std::max(12, dip_to_px(16.0f, scale));
+    const int close_gap = std::max(2, dip_to_px(2.0f, scale));
+    const int layer_gap = std::max(2, dip_to_px(2.0f, scale));
+
+    // Match core::hit_test_chrome's resize border thickness so restored caption buttons
+    // never overlap HTTOP / HTRIGHT on fractional DPI scales (125%, 175%, 225%, 275%, etc.).
+    const int max_dim = std::max(client_px.width, client_px.height);
+    int border_px = 0;
+    if (!maximized && resize_border_dip > 0 && max_dim > 0) {
+        const int scaled_border = dip_to_px(static_cast<float>(resize_border_dip), scale);
+        border_px = std::clamp(scaled_border, 1, max_dim);
+    }
+
+    int by = title_top + (title_h - btn_h + 1) / 2;
+    if (!maximized && border_px > 0) {
+        const int max_by = std::max(title_top, title_bottom - btn_h);
+        by = std::min(std::max(by, border_px), max_by);
+    }
+
+    int cursor_x = static_cast<int>(title_rc.right) - pad;
+    if (!maximized && border_px > 0 && client_px.width > 0) {
+        cursor_x = std::min(cursor_x, client_px.width - border_px);
+    }
+
+    auto place_right = [&](std::size_t idx, int w, const wchar_t* label, bool active,
+                           int gap_after) noexcept {
+        cursor_x -= w;
+        buttons[idx] = ClassicCaptionButtonSpec{
+            core::RectPx{cursor_x, by, w, btn_h},
+            label,
+            active,
+        };
+        cursor_x -= gap_after;
+    };
+
+    place_right(5, sys_w, L"", false, close_gap);  // Close
+    place_right(4, sys_w, L"", false, 0);          // Maximize
+    place_right(3, sys_w, L"", false, 0);          // Minimize
+
+    const float client_width_dip = static_cast<float>(client_px.width) / scale;
+    const bool compact_layers = use_compact_layer_buttons(client_width_dip);
+    cursor_x -= dip_to_px(compact_layers ? 4.0f : 6.0f, scale);
+    if (compact_layers) {
+        const int compact_w = std::max(14, dip_to_px(18.0f, scale));
+        place_right(2, compact_w, L"D", requested_layer == core::LayerMode::DesktopPinned,
+                    layer_gap);
+        place_right(1, compact_w, L"T", requested_layer == core::LayerMode::AlwaysOnTop,
+                    layer_gap);
+        place_right(0, compact_w, L"N", requested_layer == core::LayerMode::Normal, 0);
+    } else {
+        place_right(2, std::max(46, dip_to_px(54.0f, scale)), L"Desktop",
+                    requested_layer == core::LayerMode::DesktopPinned, layer_gap);
+        place_right(1, std::max(30, dip_to_px(36.0f, scale)), L"Top",
+                    requested_layer == core::LayerMode::AlwaysOnTop, layer_gap);
+        place_right(0, std::max(42, dip_to_px(48.0f, scale)), L"Normal",
+                    requested_layer == core::LayerMode::Normal, 0);
+    }
+
+    return buttons;
+}
+
 void draw_bevel(HDC dc,
                 const RECT& rc,
                 bool sunken,
@@ -161,6 +239,116 @@ void draw_bevel(HDC dc,
     }
 
     ::SelectObject(dc, old_pen);
+}
+
+void draw_classic_window_frame(HDC dc,
+                               const RECT& rc,
+                               HPEN pen_face,
+                               HPEN pen_hi,
+                               HPEN pen_sh,
+                               HPEN pen_frame_dark) noexcept {
+    // Classic eXperience11 outer window frame polarity:
+    //  outer TL=#D4D0C8, inner TL=#FFFFFF, inner BR=#808080, outer BR=#404040.
+    draw_bevel(dc, rc, false, pen_face, pen_hi, pen_sh, pen_frame_dark);
+}
+
+void draw_classic_caption_glyph(HDC dc,
+                                const RECT& rc,
+                                ClassicCaptionGlyph glyph,
+                                COLORREF color,
+                                float dpi_scale) noexcept {
+    if (dc == nullptr) {
+        return;
+    }
+    const int inner_l = static_cast<int>(rc.left) + 2;
+    const int inner_t = static_cast<int>(rc.top) + 2;
+    const int inner_r = static_cast<int>(rc.right) - 2;
+    const int inner_b = static_cast<int>(rc.bottom) - 2;
+    const int iw = inner_r - inner_l;
+    const int ih = inner_b - inner_t;
+    if (iw <= 0 || ih <= 0) {
+        return;
+    }
+
+    const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
+    const int max_u = std::clamp(std::min(iw / 8, ih / 7), 1,
+                                 std::numeric_limits<int>::max() / 16);
+    const int u = std::clamp(dip_to_px(1.0f, scale), 1, max_u);
+
+    HBRUSH dc_brush = static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
+    const COLORREF prev_color = ::SetDCBrushColor(dc, color);
+
+    auto fill_clipped = [&](int x0, int y0, int x1, int y1) noexcept {
+        RECT r{
+            std::clamp(x0, inner_l, inner_r),
+            std::clamp(y0, inner_t, inner_b),
+            std::clamp(x1, inner_l, inner_r),
+            std::clamp(y1, inner_t, inner_b),
+        };
+        if (r.right > r.left && r.bottom > r.top) {
+            ::FillRect(dc, &r, dc_brush);
+        }
+    };
+
+    switch (glyph) {
+        case ClassicCaptionGlyph::Minimize: {
+            const int w = std::min(iw, 6 * u);
+            const int h = std::min(ih, 2 * u);
+            const int x = inner_l + (iw - w) / 2;
+            const int y = std::max(inner_t, inner_b - h - u);
+            fill_clipped(x, y, x + w, y + h);
+            break;
+        }
+        case ClassicCaptionGlyph::Maximize: {
+            const int w = std::min(iw, 9 * u);
+            const int h = std::min(ih, 8 * u);
+            const int x = inner_l + (iw - w) / 2;
+            const int y = inner_t + (ih - h) / 2;
+            fill_clipped(x, y, x + w, y + 2 * u);           // Thick top bar
+            fill_clipped(x, y + h - u, x + w, y + h);       // Bottom border
+            fill_clipped(x, y, x + u, y + h);               // Left border
+            fill_clipped(x + w - u, y, x + w, y + h);       // Right border
+            break;
+        }
+        case ClassicCaptionGlyph::Restore: {
+            const int fw = std::min(iw, 6 * u);
+            const int fh = std::min(ih, 6 * u);
+            const int off = std::min(2 * u, std::max(1, std::min(iw - fw, ih - fh)));
+            const int total_w = fw + off;
+            const int total_h = fh + off;
+            const int fx = inner_l + (iw - total_w) / 2;
+            const int by = inner_t + (ih - total_h) / 2;
+            const int bx = fx + off;
+            const int fy = by + off;
+
+            // Back window (only non-occluded top-right segments).
+            fill_clipped(bx, by, bx + fw, by + 2 * u);            // Back top bar
+            fill_clipped(bx + fw - u, by, bx + fw, by + fh);      // Back right edge
+            fill_clipped(fx + fw, by + fh - u, bx + fw, by + fh); // Back bottom stub
+            fill_clipped(bx, by, bx + u, fy);                     // Back left stub
+
+            // Front window (full hollow box with thick top bar).
+            fill_clipped(fx, fy, fx + fw, fy + 2 * u);            // Front top bar
+            fill_clipped(fx, fy + fh - u, fx + fw, fy + fh);      // Front bottom border
+            fill_clipped(fx, fy, fx + u, fy + fh);                // Front left border
+            fill_clipped(fx + fw - u, fy, fx + fw, fy + fh);      // Front right border
+            break;
+        }
+        case ClassicCaptionGlyph::Close: {
+            const int gw = 8 * u;
+            const int gh = 7 * u;
+            const int x = inner_l + (iw - gw) / 2;
+            const int y = inner_t + (ih - gh) / 2;
+            for (int row = 0; row < 7; ++row) {
+                const int ry = y + row * u;
+                fill_clipped(x + row * u, ry, x + (row + 2) * u, ry + u);
+                fill_clipped(x + (6 - row) * u, ry, x + (8 - row) * u, ry + u);
+            }
+            break;
+        }
+    }
+
+    ::SetDCBrushColor(dc, prev_color);
 }
 
 void fill_horizontal_gradient(HDC dc,

@@ -936,6 +936,7 @@ TEST(BorderlessChrome, DesktopPinnedDpiShiftMaximizeRestartRestore_OrdersEventsW
     REQUIRE(::GetMonitorInfoW(mon, &mi) != FALSE);
 
     const LONG_PTR normal_style = ::GetWindowLongPtrW(win.hwnd(), GWL_STYLE);
+    spy.events.clear();
     ::SetWindowLongPtrW(win.hwnd(), GWL_STYLE, normal_style | static_cast<LONG_PTR>(WS_MAXIMIZE));
     ::SetWindowPos(win.hwnd(), nullptr,
                    mi.rcMonitor.left - 8,
@@ -945,6 +946,19 @@ TEST(BorderlessChrome, DesktopPinnedDpiShiftMaximizeRestartRestore_OrdersEventsW
                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     REQUIRE(::IsZoomed(win.hwnd()) != FALSE);
 
+    bool saw_work_area_calc = false;
+    for (const SeamEvent& ev : spy.events) {
+        if (ev.kind == SeamEventKind::NcCalcSize &&
+            ev.nc_ret == static_cast<LRESULT>(WVR_REDRAW) &&
+            ev.nc_out_rgrc0.left == mi.rcWork.left &&
+            ev.nc_out_rgrc0.top == mi.rcWork.top &&
+            ev.nc_out_rgrc0.right == mi.rcWork.right &&
+            ev.nc_out_rgrc0.bottom == mi.rcWork.bottom) {
+            saw_work_area_calc = true;
+        }
+    }
+    CHECK(saw_work_area_calc);
+
     next_owner = owner2.hwnd();
     spy.events.clear();
     REQUIRE(mgr.on_explorer_restarted());
@@ -953,21 +967,15 @@ TEST(BorderlessChrome, DesktopPinnedDpiShiftMaximizeRestartRestore_OrdersEventsW
     CHECK(::IsWindowVisible(win.hwnd()) == FALSE);
     CHECK(reinterpret_cast<HWND>(::GetWindowLongPtrW(win.hwnd(), GWLP_HWNDPARENT)) == owner2.hwnd());
 
-    bool saw_work_area_calc = false;
     for (const SeamEvent& ev : spy.events) {
         if (ev.kind == SeamEventKind::PosChanging) {
             CHECK(!ev.pos_mutated);
-        } else if (ev.kind == SeamEventKind::NcCalcSize) {
-            if (ev.nc_ret == static_cast<LRESULT>(WVR_REDRAW) &&
-                ev.nc_out_rgrc0.left == mi.rcWork.left &&
-                ev.nc_out_rgrc0.top == mi.rcWork.top &&
-                ev.nc_out_rgrc0.right == mi.rcWork.right &&
-                ev.nc_out_rgrc0.bottom == mi.rcWork.bottom) {
-                saw_work_area_calc = true;
-            }
         }
     }
-    CHECK(saw_work_area_calc);
+    RECT max_cr{};
+    REQUIRE(::GetClientRect(win.hwnd(), &max_cr) != FALSE);
+    CHECK_EQ(max_cr.right - max_cr.left, mi.rcWork.right - mi.rcWork.left);
+    CHECK_EQ(max_cr.bottom - max_cr.top, mi.rcWork.bottom - mi.rcWork.top);
     CHECK(capture_normal_window_bounds(win.hwnd()) == norm_canonical);
 
     const LONG_PTR max_style = ::GetWindowLongPtrW(win.hwnd(), GWL_STYLE);

@@ -423,7 +423,9 @@ platform::UniqueGdiObject<HFONT> FontLoader::create_gdi_font(bool monospace,
     const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
     const float effective_size =
         (std::isfinite(size_dip) && size_dip > 0.0f) ? size_dip : base_body_font_dip_;
-    constexpr int kMaxGdiFontPx = 16384;
+    // Cap below RICHEDIT50W's safe twip/line-metric ceiling so extreme sizes/DPIs cannot trigger
+    // internal msftedit.dll overflow exceptions when passed via WM_SETFONT.
+    constexpr int kMaxGdiFontPx = 1024;
     const int pixel_height = -std::clamp(dip_to_px(effective_size, scale), 1, kMaxGdiFontPx);
 
     // GDI matches OpenType Name ID 1 (Win32 family name), not DirectWrite typographic Name ID 16:

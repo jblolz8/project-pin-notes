@@ -25,10 +25,14 @@ HWND find_desktop_shell_owner() noexcept;
 class WindowLayerManager {
 public:
     using DesktopOwnerResolver = std::function<HWND()>;
+    using TaskbarTabUpdater = std::function<void(HWND, bool)>;
+    using WindowVisiblePredicate = std::function<bool(HWND)>;
 
     explicit WindowLayerManager(HWND hwnd = nullptr,
                                 bool initial_visible = false,
-                                DesktopOwnerResolver owner_resolver = nullptr);
+                                DesktopOwnerResolver owner_resolver = nullptr,
+                                TaskbarTabUpdater taskbar_updater = nullptr,
+                                WindowVisiblePredicate is_window_visible = nullptr);
 
     WindowLayerManager(const WindowLayerManager&) = delete;
     WindowLayerManager& operator=(const WindowLayerManager&) = delete;
@@ -65,10 +69,14 @@ private:
     bool resolve_desktop_owner();
     bool apply_desktop_pinned(bool is_visible);
     void apply_standard_layer(core::LayerMode target, bool is_visible);
+    bool query_window_visible(HWND hwnd) const;
+    void invoke_taskbar_tab_update(HWND hwnd, bool add_tab);
 
     HWND hwnd_ = nullptr;
     HWND desktop_owner_ = nullptr;
     DesktopOwnerResolver owner_resolver_{};
+    TaskbarTabUpdater taskbar_updater_{};
+    WindowVisiblePredicate is_window_visible_{};
     bool in_style_refresh_ = false;
     core::WindowLayerController controller_;
 };

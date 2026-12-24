@@ -88,6 +88,17 @@ public:
                        float dpi_scale,
                        HDWP hdwp = nullptr);
 
+    // Synchronizes RICHEDIT50W EM_SETRECT margins after an EndDeferWindowPos resize.
+    void refresh_editor_margins() noexcept { editor_host_.refresh_formatting_rect(); }
+
+    // Commits a DeferWindowPos batch (when non-null) and synchronizes RICHEDIT50W EM_SETRECT margins.
+    void commit_deferred_layout(HDWP hdwp) noexcept {
+        if (hdwp != nullptr) {
+            ::EndDeferWindowPos(hdwp);
+        }
+        refresh_editor_margins();
+    }
+
     // Renders Middle Panel chrome, banners, View Mode D2D content + scrollbar, and Chapters Panel
     // into parent's 32bpp DIB back_dc_. Returns D2D EndDraw HRESULT (e.g. D2DERR_RECREATE_TARGET).
     HRESULT paint(HDC back_dc, ID2D1DCRenderTarget* dc_rt, const core::NoteStore& store);

@@ -102,6 +102,12 @@ public:
     }
     const RECT& left_list_rect_px() const noexcept { return left_list_px_; }
     const RECT& new_temp_button_rect_px() const noexcept { return btn_new_temp_px_; }
+    const wchar_t* title_button_label(std::size_t index) const noexcept {
+        return (index < title_buttons_.size()) ? title_buttons_[index].label : L"";
+    }
+    core::RectPx title_button_rect_px(std::size_t index) const noexcept {
+        return (index < title_buttons_.size()) ? title_buttons_[index].rect : core::RectPx{};
+    }
 
 private:
     static constexpr std::uint16_t kEditorControlId = 1001;
@@ -152,7 +158,10 @@ private:
     void refresh_filtered_lists();
     void handle_store_event(const core::NoteEvent& ev);
 
-    void paint_title_bar(HDC dc, const core::MainWindowLayout& layout, float scale) const noexcept;
+    void paint_title_bar(HDC dc,
+                         const core::MainWindowLayout& layout,
+                         float scale,
+                         bool zoomed) const noexcept;
     void paint_left_panel(HDC dc,
                           const core::MainWindowLayout& layout,
                           float scale) const noexcept;
@@ -246,6 +255,7 @@ private:
     platform::UniqueGdiObject<HPEN> pen_face_{};
     platform::UniqueGdiObject<HPEN> pen_sh_{};
     platform::UniqueGdiObject<HPEN> pen_dark_{};
+    platform::UniqueGdiObject<HPEN> pen_frame_dark_{};
     platform::UniqueGdiObject<HFONT> font_ui_{};
     platform::UniqueGdiObject<HFONT> font_ui_bold_{};
 };

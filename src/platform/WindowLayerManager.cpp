@@ -1,5 +1,9 @@
 #include "platform/WindowLayerManager.hpp"
 
+#include "platform/Win32Handles.hpp"
+
+#include <shobjidl.h>
+
 #include <cwchar>
 #include <utility>
 
@@ -39,6 +43,30 @@ BOOL CALLBACK enum_worker_w_proc(HWND hwnd, LPARAM lparam) noexcept {
     return TRUE;
 }
 
+void update_taskbar_tab(HWND hwnd, bool add_tab) noexcept {
+    if (hwnd == nullptr || ::IsWindow(hwnd) == FALSE) {
+        return;
+    }
+    ScopedStaCom com_guard{};
+    if (!com_guard.init()) {
+        return;
+    }
+    UniqueComPtr<ITaskbarList> taskbar{};
+    const HRESULT hr = ::CoCreateInstance(
+        CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_ITaskbarList, taskbar.put_void());
+    if (FAILED(hr) || !taskbar) {
+        return;
+    }
+    if (FAILED(taskbar->HrInit())) {
+        return;
+    }
+    if (add_tab) {
+        (void)taskbar->AddTab(hwnd);
+    } else {
+        (void)taskbar->DeleteTab(hwnd);
+    }
+}
+
 }  // namespace
 
 HWND find_desktop_shell_owner() noexcept {
@@ -55,9 +83,13 @@ HWND find_desktop_shell_owner() noexcept {
 
 WindowLayerManager::WindowLayerManager(HWND hwnd,
                                        bool initial_visible,
-                                       DesktopOwnerResolver owner_resolver)
+                                       DesktopOwnerResolver owner_resolver,
+                                       TaskbarTabUpdater taskbar_updater,
+                                       WindowVisiblePredicate is_window_visible)
     : hwnd_(hwnd),
       owner_resolver_(std::move(owner_resolver)),
+      taskbar_updater_(std::move(taskbar_updater)),
+      is_window_visible_(std::move(is_window_visible)),
       controller_(make_controller_ops(), initial_visible) {}
 
 core::WindowLayerOps WindowLayerManager::make_controller_ops() {
@@ -146,6 +178,21 @@ bool WindowLayerManager::resolve_desktop_owner() {
     return true;
 }
 
+bool WindowLayerManager::query_window_visible(HWND hwnd) const {
+    if (hwnd == nullptr || ::IsWindow(hwnd) == FALSE) {
+        return false;
+    }
+    return is_window_visible_ ? is_window_visible_(hwnd) : (::IsWindowVisible(hwnd) != FALSE);
+}
+
+void WindowLayerManager::invoke_taskbar_tab_update(HWND hwnd, bool add_tab) {
+    if (taskbar_updater_) {
+        taskbar_updater_(hwnd, add_tab);
+    } else {
+        update_taskbar_tab(hwnd, add_tab);
+    }
+}
+
 bool WindowLayerManager::apply_desktop_pinned(bool is_visible) {
     if (hwnd_ == nullptr || ::IsWindow(hwnd_) == FALSE) {
         return false;
@@ -157,32 +204,40 @@ bool WindowLayerManager::apply_desktop_pinned(bool is_visible) {
     ScopedBoolGuard refresh_guard{in_style_refresh_};
 
     const LONG_PTR old_ex = ::GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    const HWND old_owner = reinterpret_cast<HWND>(::GetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT));
     const LONG_PTR new_ex =
         (old_ex | static_cast<LONG_PTR>(WS_EX_TOOLWINDOW)) & ~static_cast<LONG_PTR>(WS_EX_APPWINDOW);
 
-    const bool was_visible = (::IsWindowVisible(hwnd_) != FALSE);
-    const bool was_iconic = (::IsIconic(hwnd_) != FALSE);
-    const bool was_zoomed = (::IsZoomed(hwnd_) != FALSE);
-    const bool should_bracket = is_visible && was_visible;
-    const int restore_cmd =
-        was_iconic ? SW_SHOWMINNOACTIVE : (was_zoomed ? SW_SHOWNA : SW_SHOWNOACTIVATE);
+    const bool owner_changed = (old_owner != desktop_owner_);
+    const bool ex_changed = (new_ex != old_ex);
+    const bool style_or_owner_changed = owner_changed || ex_changed;
+    const bool was_visible = query_window_visible(hwnd_);
+    const bool should_update_taskbar = is_visible && was_visible;
 
-    if (should_bracket) {
-        ::ShowWindow(hwnd_, SW_HIDE);
+    // RC-1 Path A: update taskbar button live via ITaskbarList::DeleteTab BEFORE SetWindowPos
+    // (and re-invoke after Explorer restarts even when owner/ex-style didn't change) without
+    // SW_HIDE or SWP_FRAMECHANGED.
+    if (should_update_taskbar) {
+        invoke_taskbar_tab_update(hwnd_, /*add_tab=*/false);
     }
 
-    ::SetLastError(0);
-    const LONG_PTR prev_owner = ::SetWindowLongPtrW(
-        hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(desktop_owner_));
-    if (prev_owner == 0 && ::GetLastError() != 0) {
-        if (should_bracket) {
-            ::ShowWindow(hwnd_, restore_cmd);
+    if (style_or_owner_changed) {
+        if (owner_changed) {
+            ::SetLastError(0);
+            const LONG_PTR prev_owner = ::SetWindowLongPtrW(
+                hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(desktop_owner_));
+            if (prev_owner == 0 && ::GetLastError() != 0) {
+                if (should_update_taskbar &&
+                    (old_ex & static_cast<LONG_PTR>(WS_EX_TOOLWINDOW)) == 0) {
+                    invoke_taskbar_tab_update(hwnd_, /*add_tab=*/true);
+                }
+                return false;
+            }
         }
-        return false;
-    }
 
-    if (new_ex != old_ex) {
-        ::SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, new_ex);
+        if (ex_changed) {
+            ::SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, new_ex);
+        }
     }
 
     if ((old_ex & static_cast<LONG_PTR>(WS_EX_TOPMOST)) != 0) {
@@ -191,14 +246,7 @@ bool WindowLayerManager::apply_desktop_pinned(bool is_visible) {
     }
 
     ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
-                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED |
-                       SWP_NOOWNERZORDER);
-
-    if (should_bracket) {
-        ::ShowWindow(hwnd_, restore_cmd);
-        ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
-                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    }
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 
     return true;
 }
@@ -215,16 +263,7 @@ void WindowLayerManager::apply_standard_layer(core::LayerMode target, bool is_vi
     const LONG_PTR new_ex = old_ex & ~static_cast<LONG_PTR>(WS_EX_TOOLWINDOW);
 
     const bool style_or_owner_changed = (new_ex != old_ex) || (old_owner != nullptr);
-    const bool was_visible = (::IsWindowVisible(hwnd_) != FALSE);
-    const bool was_iconic = (::IsIconic(hwnd_) != FALSE);
-    const bool was_zoomed = (::IsZoomed(hwnd_) != FALSE);
-    const bool should_bracket = is_visible && was_visible && style_or_owner_changed;
-    const int restore_cmd =
-        was_iconic ? SW_SHOWMINNOACTIVE : (was_zoomed ? SW_SHOWNA : SW_SHOWNOACTIVATE);
-
-    if (should_bracket) {
-        ::ShowWindow(hwnd_, SW_HIDE);
-    }
+    const bool was_visible = query_window_visible(hwnd_);
 
     if (old_owner != nullptr) {
         ::SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, 0);
@@ -237,14 +276,10 @@ void WindowLayerManager::apply_standard_layer(core::LayerMode target, bool is_vi
     HWND insert_after =
         (target == core::LayerMode::AlwaysOnTop) ? HWND_TOPMOST : HWND_NOTOPMOST;
     ::SetWindowPos(hwnd_, insert_after, 0, 0, 0, 0,
-                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
-    if (should_bracket) {
-        ::ShowWindow(hwnd_, restore_cmd);
-        if (target == core::LayerMode::AlwaysOnTop) {
-            ::SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
-                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
+    if (is_visible && was_visible && style_or_owner_changed) {
+        invoke_taskbar_tab_update(hwnd_, /*add_tab=*/true);
     }
 }
 

@@ -70,8 +70,14 @@ private:
     std::uint64_t prev_generation_;
 };
 
+constexpr float kMinEditorDpiScale = 0.25f;
+constexpr float kMaxEditorDpiScale = 16.0f;
+
 float sanitize_dpi_scale(float dpi_scale) noexcept {
-    return (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
+    if (!std::isfinite(dpi_scale) || dpi_scale <= 0.0f) {
+        return 1.0f;
+    }
+    return std::clamp(dpi_scale, kMinEditorDpiScale, kMaxEditorDpiScale);
 }
 
 float sanitize_font_dip(float candidate) noexcept {
@@ -198,6 +204,7 @@ bool NoteEditorHost::create(HWND parent_hwnd,
         ::SendMessageW(hwnd_, EM_SETTARGETDEVICE, 0, 0);
         ::SendMessageW(hwnd_, EM_SETEVENTMASK, 0, static_cast<LPARAM>(ENM_CHANGE));
         apply_font_and_theme();
+        apply_formatting_rect();
     }
 
     return true;
@@ -255,6 +262,11 @@ void NoteEditorHost::set_bounds(const RECT& bounds) noexcept {
     const int h = static_cast<int>(std::clamp<std::int64_t>(
         raw_h, 0, static_cast<std::int64_t>(std::numeric_limits<int>::max())));
     ::SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    apply_formatting_rect();
+}
+
+void NoteEditorHost::refresh_formatting_rect() noexcept {
+    apply_formatting_rect();
 }
 
 void NoteEditorHost::set_visible(bool visible) noexcept {
@@ -281,6 +293,7 @@ void NoteEditorHost::set_dpi_scale(float dpi_scale) noexcept {
     dpi_scale_ = sanitize_dpi_scale(dpi_scale);
     if (is_created()) {
         apply_font_and_theme();
+        apply_formatting_rect();
     }
 }
 
@@ -292,6 +305,7 @@ void NoteEditorHost::set_theme(const Theme* theme) noexcept {
     theme_ = (theme != nullptr) ? *theme : default_win98_theme();
     if (is_created()) {
         apply_font_and_theme();
+        apply_formatting_rect();
     }
 }
 
@@ -302,6 +316,7 @@ void NoteEditorHost::set_monospace(bool monospace) noexcept {
     monospace_ = monospace;
     if (is_created()) {
         apply_font_and_theme();
+        apply_formatting_rect();
     }
 }
 
@@ -407,6 +422,7 @@ bool NoteEditorHost::load_note(const core::NoteRecord& rec) {
         CHARRANGE top{0, 0};
         ::SendMessageW(hwnd_, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&top));
         ::SendMessageW(hwnd_, EM_SCROLLCARET, 0, 0);
+        apply_formatting_rect();
     }
 
     loaded_note_id_ = rec.id;
@@ -469,6 +485,7 @@ bool NoteEditorHost::sync_from_store(const core::NoteRecord& rec) {
             std::clamp<LONG>(old_sel.cpMax, 0, max_cp),
         };
         ::SendMessageW(hwnd_, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&clamped));
+        apply_formatting_rect();
     }
 
     loaded_revision_ = rec.content_revision;
@@ -604,6 +621,64 @@ void NoteEditorHost::apply_font_and_theme() noexcept {
     cf.dwEffects = 0;  // Clear CFE_AUTOCOLOR so explicit Win98 text_primary is honored.
     cf.crTextColor = theme_.palette.text_primary;
     ::SendMessageW(hwnd_, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&cf));
+}
+
+void NoteEditorHost::apply_formatting_rect() noexcept {
+    if (!is_created()) {
+        return;
+    }
+
+    const int pad_x = std::max(0, dip_to_px(kNotePagePaddingXDip, dpi_scale_));
+    const int pad_y = std::max(0, dip_to_px(kNotePagePaddingYDip, dpi_scale_));
+
+    ScopedBoolGuard guard(suppress_change_);
+
+    // Bounded re-application: on narrow widths, EM_SETRECT can cause RICHEDIT50W to wrap text
+    // and toggle WS_VSCROLL, shrinking GetClientRect while retaining pre-scrollbar insets
+    // (producing an inverted EM_GETRECT unless re-applied against the updated client rect).
+    constexpr int kMaxPasses = 3;
+    for (int pass = 0; pass < kMaxPasses; ++pass) {
+        RECT client{};
+        if (::GetClientRect(hwnd_, &client) == FALSE) {
+            return;
+        }
+
+        const int cw = static_cast<int>(client.right - client.left);
+        const int ch = static_cast<int>(client.bottom - client.top);
+        if (cw <= 0 || ch <= 0) {
+            return;
+        }
+
+        // Clamp safely when the client rect is narrower/shorter than 2 * pad so RICHEDIT50W
+        // never receives an inverted formatting rectangle.
+        const int eff_pad_x = std::min(pad_x, std::max(0, (cw - 1) / 2));
+        const int eff_pad_y = std::min(pad_y, std::max(0, (ch - 1) / 2));
+
+        RECT fmt_rc{
+            client.left + eff_pad_x,
+            client.top + eff_pad_y,
+            std::max<LONG>(client.left + eff_pad_x + 1, client.right - eff_pad_x),
+            std::max<LONG>(client.top + eff_pad_y + 1, client.bottom - eff_pad_y),
+        };
+
+        RECT cur_rc{};
+        ::SendMessageW(hwnd_, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&cur_rc));
+        if (cur_rc.left == fmt_rc.left && cur_rc.top == fmt_rc.top &&
+            cur_rc.right == fmt_rc.right && cur_rc.bottom == fmt_rc.bottom) {
+            break;
+        }
+
+        ::SendMessageW(hwnd_, EM_SETRECT, 0, reinterpret_cast<LPARAM>(&fmt_rc));
+
+        RECT post_client{};
+        if (::GetClientRect(hwnd_, &post_client) == FALSE) {
+            return;
+        }
+        if (post_client.left == client.left && post_client.top == client.top &&
+            post_client.right == client.right && post_client.bottom == client.bottom) {
+            break;
+        }
+    }
 }
 
 }  // namespace pin_notes::ui

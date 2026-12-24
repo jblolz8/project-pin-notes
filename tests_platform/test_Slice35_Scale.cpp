@@ -275,18 +275,19 @@ bool popout_vectors_equal(const std::vector<pin_notes::core::PopOutWindowState>&
 
 TEST(Slice35_Scale, PopOutWindow_DibAlignmentHysteresisAndDpiSweep_BitIdenticalAndZeroGdiLeak) {
     // Part A: pure DIP threshold checks for Pop-Out Chapters Panel visibility.
+    // Restored outer inset is 4 DIP per side (8 DIP total) -> 510 - 8 = 502 (< 503), 511 - 8 = 503.
+    const pin_notes::core::PopOutWindowLayout rest_510 = pin_notes::ui::compute_win98_popout_layout(
+        pin_notes::core::SizeDip{510.0f, 384.0f}, pin_notes::core::NoteFormat::Markdown,
+        pin_notes::core::ChaptersVisibility::Expanded, false);
+    const pin_notes::core::PopOutWindowLayout rest_511 = pin_notes::ui::compute_win98_popout_layout(
+        pin_notes::core::SizeDip{511.0f, 384.0f}, pin_notes::core::NoteFormat::Markdown,
+        pin_notes::core::ChaptersVisibility::Expanded, false);
     const pin_notes::core::PopOutWindowLayout rest_512 = pin_notes::ui::compute_win98_popout_layout(
         pin_notes::core::SizeDip{512.0f, 384.0f}, pin_notes::core::NoteFormat::Markdown,
         pin_notes::core::ChaptersVisibility::Expanded, false);
-    const pin_notes::core::PopOutWindowLayout rest_513 = pin_notes::ui::compute_win98_popout_layout(
-        pin_notes::core::SizeDip{513.0f, 384.0f}, pin_notes::core::NoteFormat::Markdown,
-        pin_notes::core::ChaptersVisibility::Expanded, false);
-    const pin_notes::core::PopOutWindowLayout rest_514 = pin_notes::ui::compute_win98_popout_layout(
-        pin_notes::core::SizeDip{514.0f, 384.0f}, pin_notes::core::NoteFormat::Markdown,
-        pin_notes::core::ChaptersVisibility::Expanded, false);
-    CHECK_EQ(rest_512.show_chapters_panel, false);
-    CHECK_EQ(rest_513.show_chapters_panel, true);
-    CHECK_EQ(rest_514.show_chapters_panel, true);
+    CHECK_EQ(rest_510.show_chapters_panel, false);
+    CHECK_EQ(rest_511.show_chapters_panel, true);
+    CHECK_EQ(rest_512.show_chapters_panel, true);
 
     const pin_notes::core::PopOutWindowLayout max_502 = pin_notes::ui::compute_win98_popout_layout(
         pin_notes::core::SizeDip{502.0f, 384.0f}, pin_notes::core::NoteFormat::Markdown,

@@ -413,24 +413,25 @@ TEST(Slice35_Boundaries, PopOutWindow_ShowsChaptersPanel_TracksNarrowWidthThresh
     REQUIRE(pop != nullptr);
     const float scale = ui::get_window_dpi_scale(pop->hwnd());
 
+    // Restored outer inset is 4 DIP per side (8 DIP total) -> 510 - 8 = 502 (< 503), 512 - 8 = 504.
+    const int w510_px = ui::dip_to_px(510.0f, scale);
     const int w512_px = ui::dip_to_px(512.0f, scale);
-    const int w514_px = ui::dip_to_px(514.0f, scale);
     const int h480_px = ui::dip_to_px(480.0f, scale);
+
+    ::SetWindowPos(pop->hwnd(), nullptr, 0, 0, w510_px, h480_px,
+                   SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    const core::PopOutWindowLayout layout_510 = ui::compute_win98_popout_layout(
+        core::SizeDip{510.0f, 480.0f}, core::NoteFormat::Markdown,
+        core::ChaptersVisibility::Expanded, false);
+    CHECK_EQ(layout_510.show_chapters_panel, false);
+    CHECK_EQ(pop->shows_chapters_panel(), false);
 
     ::SetWindowPos(pop->hwnd(), nullptr, 0, 0, w512_px, h480_px,
                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     const core::PopOutWindowLayout layout_512 = ui::compute_win98_popout_layout(
         core::SizeDip{512.0f, 480.0f}, core::NoteFormat::Markdown,
         core::ChaptersVisibility::Expanded, false);
-    CHECK_EQ(layout_512.show_chapters_panel, false);
-    CHECK_EQ(pop->shows_chapters_panel(), false);
-
-    ::SetWindowPos(pop->hwnd(), nullptr, 0, 0, w514_px, h480_px,
-                   SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    const core::PopOutWindowLayout layout_514 = ui::compute_win98_popout_layout(
-        core::SizeDip{514.0f, 480.0f}, core::NoteFormat::Markdown,
-        core::ChaptersVisibility::Expanded, false);
-    CHECK_EQ(layout_514.show_chapters_panel, true);
+    CHECK_EQ(layout_512.show_chapters_panel, true);
     CHECK_EQ(pop->shows_chapters_panel(), true);
 
     CHECK(coord.close_popout_for_note(id));

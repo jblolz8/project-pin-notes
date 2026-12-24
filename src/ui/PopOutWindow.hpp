@@ -84,6 +84,12 @@ public:
     NotePaneView& note_pane() noexcept { return note_pane_; }
     const NotePaneView& note_pane() const noexcept { return note_pane_; }
     bool is_in_dispatch() const noexcept { return dispatch_depth_ > 0; }
+    const wchar_t* title_button_label(std::size_t index) const noexcept {
+        return (index < title_buttons_.size()) ? title_buttons_[index].label : L"";
+    }
+    core::RectPx title_button_rect_px(std::size_t index) const noexcept {
+        return (index < title_buttons_.size()) ? title_buttons_[index].rect : core::RectPx{};
+    }
 
 private:
     static constexpr std::uint16_t kEditorControlId = 1001;
@@ -126,7 +132,10 @@ private:
     void update_window_title() noexcept;
     void handle_store_event(const core::NoteEvent& ev);
 
-    void paint_title_bar(HDC dc, const core::PopOutWindowLayout& layout, float scale) const noexcept;
+    void paint_title_bar(HDC dc,
+                         const core::PopOutWindowLayout& layout,
+                         float scale,
+                         bool zoomed) const noexcept;
 
     int hit_title_button(int x_px, int y_px) const noexcept;
     void trigger_title_button(TitleButtonId id);
@@ -174,6 +183,7 @@ private:
     platform::UniqueGdiObject<HPEN> pen_face_{};
     platform::UniqueGdiObject<HPEN> pen_sh_{};
     platform::UniqueGdiObject<HPEN> pen_dark_{};
+    platform::UniqueGdiObject<HPEN> pen_frame_dark_{};
     platform::UniqueGdiObject<HFONT> font_ui_{};
     platform::UniqueGdiObject<HFONT> font_ui_bold_{};
 };

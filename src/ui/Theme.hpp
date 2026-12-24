@@ -18,6 +18,10 @@
 namespace pin_notes::ui {
 
 inline constexpr float kMinBaseBodyFontDip = 16.0f;
+inline constexpr float kNotePagePaddingXDip = 16.0f;
+inline constexpr float kNotePagePaddingYDip = 12.0f;
+// TODO: replace compact N/T/D layer buttons with icons
+inline constexpr float kCompactLayerButtonsThresholdDip = 420.0f;
 
 // Tunable default user-facing copy constants for DEC-013 and DEC-014.
 inline constexpr std::wstring_view kDefaultWatcherCapWarningText =
@@ -32,17 +36,18 @@ inline constexpr std::wstring_view kDefaultStartupPolicyBlockedMessage =
     L"Windows policy prevented updating the Run on Startup registry entry. Your startup "
     L"setting was not changed.";
 
-// Data-driven 100%-opaque palette tokens (default: authentic Windows 98 Classic).
+// Data-driven 100%-opaque palette tokens (default: authentic eXperience11 Windows Classic).
 struct ThemePalette {
     COLORREF chrome_face = RGB(212, 208, 200);           // #D4D0C8 3D face
-    COLORREF highlight = RGB(255, 255, 255);             // #FFFFFF outer raised highlight
+    COLORREF highlight = RGB(255, 255, 255);             // #FFFFFF raised highlight
     COLORREF shadow = RGB(128, 128, 128);                // #808080 3D shadow
-    COLORREF dark_shadow = RGB(0, 0, 0);                 // #000000 3D dark shadow
+    COLORREF dark_shadow = RGB(0, 0, 0);                 // #000000 3D dark shadow (controls/wells)
+    COLORREF frame_outer_shadow = RGB(64, 64, 64);       // #404040 Classic outer window frame BR
 
-    COLORREF title_active_left = RGB(0, 0, 128);         // #000080 active caption start
-    COLORREF title_active_right = RGB(16, 132, 208);     // #1084D0 active caption end
+    COLORREF title_active_left = RGB(10, 36, 106);       // #0A246A active caption start
+    COLORREF title_active_right = RGB(166, 202, 240);    // #A6CAF0 active caption end
     COLORREF title_inactive_left = RGB(128, 128, 128);   // #808080 inactive caption start
-    COLORREF title_inactive_right = RGB(181, 181, 181);  // #B5B5B5 inactive caption end
+    COLORREF title_inactive_right = RGB(192, 192, 192);  // #C0C0C0 inactive caption end
     COLORREF title_text = RGB(255, 255, 255);            // #FFFFFF active caption text
     COLORREF title_inactive_text = RGB(212, 208, 200);   // #D4D0C8 inactive caption text
 
@@ -95,11 +100,11 @@ struct Theme {
 };
 
 struct Win98ChromeMetrics {
-    float outer_inset_dip = 5.0f;   // 2px raised 3D outer frame + 3px #D4D0C8 gutter (0 when maximized)
-    float title_strip_dip = 22.0f;  // Compact classic Win98 title strip inside the inset
-    float title_gap_dip = 2.0f;     // Thin #D4D0C8 separator between title bar and sunken panels
-    float button_pad_dip = 2.0f;    // Inner button padding (5 + 2 = 7px >= 6px resize border at 100% DPI)
-    int caption_height_dip = 27;    // Total caption height from window top for ChromeHitConfig
+    float outer_inset_dip = 4.0f;   // 2px Classic outer frame + 2px #D4D0C8 gutter (0 when maximized)
+    float title_strip_dip = 18.0f;  // Authentic eXperience11 Classic 18px title strip
+    float title_gap_dip = 1.0f;     // Thin 1px #D4D0C8 separator between title bar and sunken panels
+    float button_pad_dip = 2.0f;    // Inner button padding (4 + 2 = 6px >= 6px resize border at 100% DPI)
+    int caption_height_dip = 22;    // Total caption height from window top (restored: 4+18, maximized: 18)
 };
 
 // Returns the immutable default 100%-opaque Windows 98 Classic theme.
@@ -128,6 +133,35 @@ int dip_to_px(float dip, float dpi_scale) noexcept;
 RECT to_win_rect(const core::RectDip& r, float dpi_scale) noexcept;
 RECT to_win_rect(const core::RectPx& r) noexcept;
 
+enum class ClassicCaptionGlyph {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+};
+
+struct ClassicCaptionButtonSpec {
+    core::RectPx rect{};
+    const wchar_t* label = L"";
+    bool active = false;
+};
+
+// TODO: replace compact N/T/D layer buttons with icons
+constexpr bool use_compact_layer_buttons(float client_width_dip) noexcept {
+    return !(client_width_dip >= kCompactLayerButtonsThresholdDip);
+}
+
+// Computes pixel-aligned Win98 Classic title-bar buttons in canonical order:
+//   [0]=LayerNormal, [1]=LayerTop, [2]=LayerDesktop, [3]=Minimize, [4]=Maximize, [5]=Close.
+// Ensures restored buttons stay strictly clear of HTTOP/HTRIGHT resize borders across DPI scales.
+std::array<ClassicCaptionButtonSpec, 6> compute_win98_caption_buttons(
+    const core::RectDip& title_bar_dip,
+    core::SizePx client_px,
+    float dpi_scale,
+    bool maximized,
+    int resize_border_dip,
+    core::LayerMode requested_layer) noexcept;
+
 // Authentic Win98 2px 3D bevel drawing (EDGE_SUNKEN when sunken == true, EDGE_RAISED otherwise).
 void draw_bevel(HDC dc,
                 const RECT& rc,
@@ -136,6 +170,22 @@ void draw_bevel(HDC dc,
                 HPEN pen_face,
                 HPEN pen_sh,
                 HPEN pen_dark) noexcept;
+
+// Authentic eXperience11 Windows Classic outer raised window frame bevel
+// (outer TL #D4D0C8, inner TL #FFFFFF, inner BR #808080, outer BR #404040).
+void draw_classic_window_frame(HDC dc,
+                               const RECT& rc,
+                               HPEN pen_face,
+                               HPEN pen_hi,
+                               HPEN pen_sh,
+                               HPEN pen_frame_dark) noexcept;
+
+// Draws pixel-crisp Windows Classic vector caption glyphs (no font characters) inside `rc`.
+void draw_classic_caption_glyph(HDC dc,
+                                const RECT& rc,
+                                ClassicCaptionGlyph glyph,
+                                COLORREF color,
+                                float dpi_scale = 1.0f) noexcept;
 
 // Stepped horizontal gradient fill for classic Win98 active/inactive title bars.
 void fill_horizontal_gradient(HDC dc,

@@ -64,6 +64,7 @@ public:
     std::uint16_t control_id() const noexcept;
 
     void set_bounds(const RECT& bounds) noexcept;
+    void refresh_formatting_rect() noexcept;
     void set_visible(bool visible) noexcept;
     bool is_visible() const noexcept;
     void focus() noexcept;
@@ -111,6 +112,7 @@ public:
 private:
     bool set_editor_text_wide(const std::wstring& wide_text) noexcept;
     void apply_font_and_theme() noexcept;
+    void apply_formatting_rect() noexcept;
 
     // Destruction order invariant: hwnd_ is destroyed in destroy() BEFORE font_, msftedit_module_,
     // and STA COM teardown (sta_com_).

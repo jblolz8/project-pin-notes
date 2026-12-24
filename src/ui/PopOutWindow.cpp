@@ -168,17 +168,22 @@ bool PopOutWindow::create(HINSTANCE instance,
     note_pane_.bind_note(coordinator_.store(), note_id_);
     layer_manager_.set_hwnd(hwnd_);
     refresh_watcher_banner();
+    layer_manager_.set_visible(false);
+    (void)layer_manager_.apply_mode(state.layer);
     recompute_layout(false);
-
     if (show_window) {
-        ::ShowWindow(hwnd_, cmd_show);
+        const bool desktop_no_activate =
+            (state.layer == core::LayerMode::DesktopPinned) &&
+            (cmd_show == SW_SHOWNORMAL || cmd_show == SW_SHOW || cmd_show == SW_SHOWDEFAULT);
+        ::ShowWindow(hwnd_, desktop_no_activate ? SW_SHOWNOACTIVATE : cmd_show);
+        active_ = !desktop_no_activate && (::GetForegroundWindow() == hwnd_);
         ::UpdateWindow(hwnd_);
         layer_manager_.set_visible(::IsWindowVisible(hwnd_) != FALSE);
-        (void)layer_manager_.apply_mode(state.layer);
+        if (state.layer == core::LayerMode::DesktopPinned && layer_manager_.desktop_attached()) {
+            ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
         ::InvalidateRect(hwnd_, nullptr, FALSE);
-    } else {
-        layer_manager_.set_visible(false);
-        (void)layer_manager_.apply_mode(state.layer);
     }
 
     return true;
@@ -214,11 +219,15 @@ void PopOutWindow::focus_existing() {
     if (is_desktop_pinned) {
         if (::IsIconic(hwnd_) != FALSE) {
             if (!layer_manager_.desktop_attached()) {
+                layer_manager_.set_visible(::IsWindowVisible(hwnd_) != FALSE);
                 (void)layer_manager_.apply_mode(core::LayerMode::DesktopPinned);
             }
             ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+            layer_manager_.set_visible(::IsWindowVisible(hwnd_) != FALSE);
             ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            recompute_layout(true);
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
         }
         return;
     }
@@ -269,6 +278,7 @@ void PopOutWindow::rebuild_gdi_resources(float dpi_scale) noexcept {
     pen_face_.reset(::CreatePen(PS_SOLID, 1, pal.chrome_face));
     pen_sh_.reset(::CreatePen(PS_SOLID, 1, pal.shadow));
     pen_dark_.reset(::CreatePen(PS_SOLID, 1, pal.dark_shadow));
+    pen_frame_dark_.reset(::CreatePen(PS_SOLID, 1, pal.frame_outer_shadow));
 
     const float ui_dip = coordinator_.theme().typography.ui_chrome_dip;
     font_ui_ = coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_MEDIUM, false);
@@ -363,7 +373,6 @@ void PopOutWindow::recompute_layout(bool defer_children) {
 
     const float scale = get_window_dpi_scale(hwnd_);
     const bool zoomed = (::IsZoomed(hwnd_) != FALSE);
-    const Win98ChromeMetrics cm = win98_chrome_metrics(zoomed);
     const core::SizeDip client_dip{
         static_cast<float>(width) / scale,
         static_cast<float>(height) / scale,
@@ -376,51 +385,24 @@ void PopOutWindow::recompute_layout(bool defer_children) {
     const core::PopOutWindowLayout layout =
         compute_win98_popout_layout(client_dip, fmt, chap_vis, zoomed);
 
-    // Title bar buttons.
-    const RECT title_rc = to_win_rect(layout.title_bar, scale);
-    const int title_top = static_cast<int>(title_rc.top);
-    const int title_h = static_cast<int>(title_rc.bottom - title_rc.top);
-    const int pad = std::max(2, dip_to_px(cm.button_pad_dip, scale));
-    const int btn_h = std::max(14, title_h - pad * 2);
-    const int sys_w = std::max(18, dip_to_px(18.0f, scale));
-    const int mode_w = std::max(48, dip_to_px(54.0f, scale));
-    const int gap = std::max(2, dip_to_px(2.0f, scale));
-    const int by = title_top + (title_h - btn_h) / 2;
-
-    int cursor_x = static_cast<int>(title_rc.right) - pad;
-    auto place_right = [&](TitleButtonId id, int w, const wchar_t* label, bool active) {
-        cursor_x -= w;
-        title_buttons_[static_cast<std::size_t>(id)] = TitleButton{
-            id,
-            core::RectPx{cursor_x, by, w, btn_h},
-            label,
-            active,
-        };
-        cursor_x -= gap;
-    };
-
-    const core::LayerMode req = layer_manager_.requested_layer();
-    place_right(TitleButtonId::Close, sys_w, L"X", false);
-    place_right(TitleButtonId::Maximize, sys_w, zoomed ? L"\u25A3" : L"\u25A1", false);
-    place_right(TitleButtonId::Minimize, sys_w, L"_", false);
-
-    cursor_x -= dip_to_px(6.0f, scale);
-    place_right(TitleButtonId::LayerDesktop, mode_w + dip_to_px(6.0f, scale), L"Desktop",
-                req == core::LayerMode::DesktopPinned);
-    place_right(TitleButtonId::LayerTop, mode_w - dip_to_px(12.0f, scale), L"Top",
-                req == core::LayerMode::AlwaysOnTop);
-    place_right(TitleButtonId::LayerNormal, mode_w, L"Normal", req == core::LayerMode::Normal);
-
+    // Title bar buttons (eXperience11 Classic: 16x14 caption buttons, 0px Min/Max gap, 2px before Close).
+    const auto specs = compute_win98_caption_buttons(
+        layout.title_bar, core::SizePx{width, height}, scale, zoomed, kResizeBorderDip,
+        layer_manager_.requested_layer());
     for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
+        title_buttons_[i] = TitleButton{
+            static_cast<TitleButtonId>(i),
+            specs[i].rect,
+            specs[i].label,
+            specs[i].active,
+        };
         interactive_caption_rects_[i] = title_buttons_[i].rect;
     }
 
     HDWP hdwp = defer_children ? ::BeginDeferWindowPos(1) : nullptr;
     hdwp = note_pane_.update_layout(coordinator_.store(), layout.middle_panel,
                                     layout.chapters_panel, layout.show_chapters_panel, scale, hdwp);
-    if (hdwp != nullptr) {
-        ::EndDeferWindowPos(hdwp);
-    }
+    note_pane_.commit_deferred_layout(hdwp);
 }
 
 void PopOutWindow::update_window_title() noexcept {
@@ -456,6 +438,8 @@ void PopOutWindow::handle_store_event(const core::NoteEvent& ev) {
     if (hwnd_ != nullptr) {
         if (ev.kind != core::NoteEventKind::NoteContentChanged) {
             recompute_layout(true);
+        } else if (note_pane_.is_edit_mode()) {
+            note_pane_.refresh_editor_margins();
         }
         ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -463,7 +447,8 @@ void PopOutWindow::handle_store_event(const core::NoteEvent& ev) {
 
 void PopOutWindow::paint_title_bar(HDC dc,
                                    const core::PopOutWindowLayout& layout,
-                                   float scale) const noexcept {
+                                   float scale,
+                                   bool zoomed) const noexcept {
     const ThemePalette& pal = coordinator_.theme().palette;
     const RECT title_rc = to_win_rect(layout.title_bar, scale);
     fill_horizontal_gradient(dc, title_rc,
@@ -472,7 +457,7 @@ void PopOutWindow::paint_title_bar(HDC dc,
 
     const int title_h = static_cast<int>(title_rc.bottom - title_rc.top);
     const int icon_draw_px = (title_h > 2) ? std::min(title_h - 2, titlebar_icon_px_) : 0;
-    const int icon_x = title_rc.left + dip_to_px(3.0f, scale);
+    const int icon_x = title_rc.left + dip_to_px(2.0f, scale);
     const int icon_y = title_rc.top + (title_h - icon_draw_px) / 2;
     HICON draw_icon = titlebar_icon_ ? titlebar_icon_.get() : fallback_small_icon_;
     if (draw_icon != nullptr && icon_draw_px > 0) {
@@ -486,12 +471,12 @@ void PopOutWindow::paint_title_bar(HDC dc,
 
     RECT text_rc = title_rc;
     text_rc.left = icon_x + ((draw_icon != nullptr && icon_draw_px > 0)
-                                 ? (icon_draw_px + dip_to_px(5.0f, scale))
+                                 ? (icon_draw_px + dip_to_px(4.0f, scale))
                                  : dip_to_px(4.0f, scale));
     text_rc.right = std::max<LONG>(
         text_rc.left,
         static_cast<LONG>(title_buttons_[static_cast<std::size_t>(TitleButtonId::LayerNormal)].rect.x -
-                          dip_to_px(6.0f, scale)));
+                          dip_to_px(4.0f, scale)));
     if (text_rc.right > text_rc.left) {
         ::DrawTextW(dc, cached_caption_.c_str(), static_cast<int>(cached_caption_.size()),
                     &text_rc,
@@ -511,7 +496,25 @@ void PopOutWindow::paint_title_bar(HDC dc,
         if (is_pressed) {
             ::OffsetRect(&lrc, 1, 1);
         }
-        ::DrawTextW(dc, btn.label, -1, &lrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        switch (btn.id) {
+            case TitleButtonId::Minimize:
+                draw_classic_caption_glyph(dc, lrc, ClassicCaptionGlyph::Minimize,
+                                           pal.text_primary, scale);
+                break;
+            case TitleButtonId::Maximize:
+                draw_classic_caption_glyph(
+                    dc, lrc, zoomed ? ClassicCaptionGlyph::Restore : ClassicCaptionGlyph::Maximize,
+                    pal.text_primary, scale);
+                break;
+            case TitleButtonId::Close:
+                draw_classic_caption_glyph(dc, lrc, ClassicCaptionGlyph::Close,
+                                           pal.text_primary, scale);
+                break;
+            default:
+                ::DrawTextW(dc, btn.label, -1, &lrc,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                break;
+        }
     }
     ::SelectObject(dc, old_font);
 }
@@ -547,7 +550,7 @@ void PopOutWindow::paint_to_dc(HDC target_dc) {
     ::FillRect(dc, &cr, brush_chrome_.get());
 
     // 2. Title bar + icon + Layer Mode & system buttons.
-    paint_title_bar(dc, layout, scale);
+    paint_title_bar(dc, layout, scale, zoomed);
 
     // 3. Embedded NotePaneView (Middle Panel + .md-only Chapters Panel).
     ensure_dc_render_target();
@@ -558,9 +561,10 @@ void PopOutWindow::paint_to_dc(HDC target_dc) {
         (void)note_pane_.paint(dc, dc_rt_.get(), coordinator_.store());
     }
 
-    // 4. Outer 2px raised 3D Win98 window frame when not maximized.
+    // 4. Outer 2px raised 3D eXperience11 Classic window frame when not maximized.
     if (!zoomed) {
-        draw_bevel(dc, cr, false, pen_hi_.get(), pen_face_.get(), pen_sh_.get(), pen_dark_.get());
+        draw_classic_window_frame(dc, cr, pen_face_.get(), pen_hi_.get(), pen_sh_.get(),
+                                  pen_frame_dark_.get());
     }
 
     if (use_back) {

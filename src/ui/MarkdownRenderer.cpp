@@ -25,12 +25,12 @@ constexpr float kMaxViewportWidthDip = 32768.0f;
 constexpr float kMinTextColumnWidthDip = 32.0f;
 constexpr float kMaxLayoutHeightDip = 1.0e6f;
 
-constexpr float kPagePaddingX = 16.0f;
-constexpr float kPagePaddingY = 12.0f;
-constexpr float kBlockGap = 10.0f;
-constexpr float kListItemGap = 4.0f;
-constexpr float kHeadingTopExtraGap = 8.0f;
-constexpr float kHeadingRuleGap = 4.0f;
+constexpr float kPagePaddingX = kNotePagePaddingXDip;
+constexpr float kPagePaddingY = kNotePagePaddingYDip;
+constexpr float kBlockGap = 5.0f;
+constexpr float kListItemGap = 2.0f;
+constexpr float kHeadingTopExtraGap = 5.0f;
+constexpr float kHeadingRuleGap = 3.0f;
 constexpr float kHeadingRuleHeight = 1.0f;
 
 constexpr float kQuoteIndentPerLevel = 16.0f;

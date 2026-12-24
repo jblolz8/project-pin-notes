@@ -531,7 +531,7 @@ TEST(Slice31_Theme, CoreDefaultsExactCollapseThresholdsDegeneratesAndColorBytes)
 
     // Parity with shifted core::compute_main_layout / core::compute_popout_layout.
     core::LayoutMetrics win98_metrics{};
-    win98_metrics.title_bar_height = 24.0f;
+    win98_metrics.title_bar_height = 19.0f;
     win98_metrics.splitter_thickness = 3.0f;
     const core::SizeDip client{960.0f, 640.0f};
 
@@ -542,7 +542,7 @@ TEST(Slice31_Theme, CoreDefaultsExactCollapseThresholdsDegeneratesAndColorBytes)
         core::MainWindowLayout expected_main = core::compute_main_layout(
             inner, core::NoteFormat::Markdown, core::ChaptersVisibility::Expanded, win98_metrics);
         shift_non_empty(expected_main.title_bar, inset);
-        expected_main.title_bar.height = std::min(expected_main.title_bar.height, 22.0f);
+        expected_main.title_bar.height = std::min(expected_main.title_bar.height, 18.0f);
         shift_non_empty(expected_main.left_panel, inset);
         shift_non_empty(expected_main.left_splitter, inset);
         shift_non_empty(expected_main.middle_panel, inset);
@@ -559,14 +559,14 @@ TEST(Slice31_Theme, CoreDefaultsExactCollapseThresholdsDegeneratesAndColorBytes)
         check_rect_dip_eq(_ctx, actual_main.middle_panel, expected_main.middle_panel);
         check_rect_dip_eq(_ctx, actual_main.chapters_splitter, expected_main.chapters_splitter);
         check_rect_dip_eq(_ctx, actual_main.chapters_panel, expected_main.chapters_panel);
-        CHECK_EQ(actual_main.title_bar.height, 22.0f);
-        CHECK_EQ(actual_main.title_bar.y + actual_main.title_bar.height + 2.0f,
+        CHECK_EQ(actual_main.title_bar.height, 18.0f);
+        CHECK_EQ(actual_main.title_bar.y + actual_main.title_bar.height + 1.0f,
                  actual_main.middle_panel.y);
 
         core::PopOutWindowLayout expected_popout = core::compute_popout_layout(
             inner, core::NoteFormat::Markdown, core::ChaptersVisibility::Expanded, win98_metrics);
         shift_non_empty(expected_popout.title_bar, inset);
-        expected_popout.title_bar.height = std::min(expected_popout.title_bar.height, 22.0f);
+        expected_popout.title_bar.height = std::min(expected_popout.title_bar.height, 18.0f);
         shift_non_empty(expected_popout.middle_panel, inset);
         shift_non_empty(expected_popout.chapters_splitter, inset);
         shift_non_empty(expected_popout.chapters_panel, inset);
@@ -578,12 +578,12 @@ TEST(Slice31_Theme, CoreDefaultsExactCollapseThresholdsDegeneratesAndColorBytes)
         check_rect_dip_eq(_ctx, actual_popout.middle_panel, expected_popout.middle_panel);
         check_rect_dip_eq(_ctx, actual_popout.chapters_splitter, expected_popout.chapters_splitter);
         check_rect_dip_eq(_ctx, actual_popout.chapters_panel, expected_popout.chapters_panel);
-        CHECK_EQ(actual_popout.title_bar.height, 22.0f);
-        CHECK_EQ(actual_popout.title_bar.y + actual_popout.title_bar.height + 2.0f,
+        CHECK_EQ(actual_popout.title_bar.height, 18.0f);
+        CHECK_EQ(actual_popout.title_bar.y + actual_popout.title_bar.height + 1.0f,
                  actual_popout.middle_panel.y);
     }
 
-    // Exact Win98 splitter = 3.0f collapse thresholds (.md, Expanded, height 400.0f).
+    // Exact eXperience11 Classic splitter = 3.0f collapse thresholds (.md, Expanded, height 400.0f).
     const auto main_at = [](float w, bool maximized) {
         return ui::compute_win98_main_layout(core::SizeDip{w, 400.0f}, core::NoteFormat::Markdown,
                                              core::ChaptersVisibility::Expanded, maximized);
@@ -593,24 +593,24 @@ TEST(Slice31_Theme, CoreDefaultsExactCollapseThresholdsDegeneratesAndColorBytes)
                                                core::ChaptersVisibility::Expanded, maximized);
     };
 
-    // Main restored: 532 vs 533 and 755 vs 756.
-    CHECK(!main_at(532.0f, false).show_left_panel);
+    // Main restored (inset=4 -> 2*4=8): 530 vs 531 and 753 vs 754.
+    CHECK(!main_at(530.0f, false).show_left_panel);
     {
-        const core::MainWindowLayout m = main_at(533.0f, false);
+        const core::MainWindowLayout m = main_at(531.0f, false);
         CHECK(m.show_left_panel);
         CHECK_EQ(m.left_splitter.width, 3.0f);
         CHECK_EQ(m.middle_panel.width, 280.0f);
         CHECK(!m.show_chapters_panel);
     }
-    CHECK(!main_at(755.0f, false).show_chapters_panel);
+    CHECK(!main_at(753.0f, false).show_chapters_panel);
     {
-        const core::MainWindowLayout m = main_at(756.0f, false);
+        const core::MainWindowLayout m = main_at(754.0f, false);
         CHECK(m.show_chapters_panel);
         CHECK_EQ(m.chapters_splitter.width, 3.0f);
         CHECK_EQ(m.chapters_panel.width, 220.0f);
     }
 
-    // Main maximized: 522 vs 523 and 745 vs 746.
+    // Main maximized (inset=0): 522 vs 523 and 745 vs 746.
     CHECK(!main_at(522.0f, true).show_left_panel);
     {
         const core::MainWindowLayout m = main_at(523.0f, true);
@@ -627,16 +627,16 @@ TEST(Slice31_Theme, CoreDefaultsExactCollapseThresholdsDegeneratesAndColorBytes)
         CHECK_EQ(m.chapters_panel.width, 220.0f);
     }
 
-    // Pop-Out restored: 512 vs 513.
-    CHECK(!popout_at(512.0f, false).show_chapters_panel);
+    // Pop-Out restored (inset=4 -> 2*4=8): 510 vs 511.
+    CHECK(!popout_at(510.0f, false).show_chapters_panel);
     {
-        const core::PopOutWindowLayout p = popout_at(513.0f, false);
+        const core::PopOutWindowLayout p = popout_at(511.0f, false);
         CHECK(p.show_chapters_panel);
         CHECK_EQ(p.chapters_splitter.width, 3.0f);
         CHECK_EQ(p.middle_panel.width, 280.0f);
     }
 
-    // Pop-Out maximized: 502 vs 503.
+    // Pop-Out maximized (inset=0): 502 vs 503.
     CHECK(!popout_at(502.0f, true).show_chapters_panel);
     {
         const core::PopOutWindowLayout p = popout_at(503.0f, true);
@@ -645,7 +645,7 @@ TEST(Slice31_Theme, CoreDefaultsExactCollapseThresholdsDegeneratesAndColorBytes)
         CHECK_EQ(p.middle_panel.width, 280.0f);
     }
 
-    // Degenerate SizeDip inputs on restored Main.
+    // Degenerate SizeDip inputs on restored Main (inset=4, title_bar_height=19).
     struct DegenerateCase {
         core::SizeDip size;
         float expected_empty_mid_y;
@@ -653,11 +653,11 @@ TEST(Slice31_Theme, CoreDefaultsExactCollapseThresholdsDegeneratesAndColorBytes)
     const std::array<DegenerateCase, 7> kDegenerates = {{
         {core::SizeDip{0.0f, 0.0f}, 0.0f},
         {core::SizeDip{-10.0f, -20.0f}, 0.0f},
-        {core::SizeDip{std::numeric_limits<float>::quiet_NaN(), 400.0f}, 24.0f},
-        {core::SizeDip{std::numeric_limits<float>::infinity(), 400.0f}, 24.0f},
+        {core::SizeDip{std::numeric_limits<float>::quiet_NaN(), 400.0f}, 19.0f},
+        {core::SizeDip{std::numeric_limits<float>::infinity(), 400.0f}, 19.0f},
+        {core::SizeDip{6.0f, 6.0f}, 0.0f},
         {core::SizeDip{8.0f, 8.0f}, 0.0f},
-        {core::SizeDip{10.0f, 10.0f}, 0.0f},
-        {core::SizeDip{10.0f, 11.0f}, 1.0f},
+        {core::SizeDip{8.0f, 9.0f}, 1.0f},
     }};
     for (const DegenerateCase& dc : kDegenerates) {
         const core::MainWindowLayout m = ui::compute_win98_main_layout(
@@ -681,25 +681,25 @@ TEST(Slice31_Theme, CoreDefaultsExactCollapseThresholdsDegeneratesAndColorBytes)
     }
 
     {
-        const core::MainWindowLayout m11 = ui::compute_win98_main_layout(
-            core::SizeDip{11.0f, 11.0f}, core::NoteFormat::Markdown,
+        const core::MainWindowLayout m9 = ui::compute_win98_main_layout(
+            core::SizeDip{9.0f, 9.0f}, core::NoteFormat::Markdown,
             core::ChaptersVisibility::Expanded, false);
-        check_rect_dip_eq(_ctx, m11.title_bar, core::RectDip{5.0f, 5.0f, 1.0f, 1.0f});
-        CHECK(m11.middle_panel.empty());
+        check_rect_dip_eq(_ctx, m9.title_bar, core::RectDip{4.0f, 4.0f, 1.0f, 1.0f});
+        CHECK(m9.middle_panel.empty());
     }
     {
-        const core::MainWindowLayout m35 = ui::compute_win98_main_layout(
-            core::SizeDip{11.0f, 35.0f}, core::NoteFormat::Markdown,
+        const core::MainWindowLayout m28 = ui::compute_win98_main_layout(
+            core::SizeDip{9.0f, 28.0f}, core::NoteFormat::Markdown,
             core::ChaptersVisibility::Expanded, false);
-        check_rect_dip_eq(_ctx, m35.title_bar, core::RectDip{5.0f, 5.0f, 1.0f, 22.0f});
-        check_rect_dip_eq(_ctx, m35.middle_panel, core::RectDip{5.0f, 29.0f, 1.0f, 1.0f});
+        check_rect_dip_eq(_ctx, m28.title_bar, core::RectDip{4.0f, 4.0f, 1.0f, 18.0f});
+        check_rect_dip_eq(_ctx, m28.middle_panel, core::RectDip{4.0f, 23.0f, 1.0f, 1.0f});
     }
 
     // Exact finite dip_to_px and to_win_rect conversions.
     CHECK_EQ(ui::dip_to_px(10.0f, 1.25f), 13);
     CHECK_EQ(ui::dip_to_px(10.0f, 1.5f), 15);
-    check_rect_eq(_ctx, ui::to_win_rect(core::RectDip{5.0f, 5.0f, 100.0f, 22.0f}, 1.5f),
-                  RECT{8, 8, 158, 41});
+    check_rect_eq(_ctx, ui::to_win_rect(core::RectDip{4.0f, 4.0f, 100.0f, 18.0f}, 1.5f),
+                  RECT{6, 6, 156, 33});
     check_rect_eq(_ctx, ui::to_win_rect(core::RectPx{10, 20, 30, 40}), RECT{10, 20, 40, 60});
 }
 
