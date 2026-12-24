@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -37,6 +38,13 @@ struct NotePaneCallbacks {
     std::function<void(core::NoteId)> on_keep_local_edits;
     std::function<void(std::string_view href)> on_open_hyperlink;
     std::function<void()> on_layout_changed;
+    std::function<void()> on_toggle_left_panel;
+};
+
+struct NotePaneTooltipHit {
+    int zone_id = -1;
+    RECT anchor_client_rc{};
+    std::wstring text;
 };
 
 // Shared flat, non-virtual note viewing/editing pane embedded in both MainWindow and PopOutWindow.
@@ -65,6 +73,8 @@ public:
     void set_dpi_scale(float dpi_scale) noexcept;
     void set_watcher_warning(std::wstring warning_text);
     const std::wstring& watcher_warning() const noexcept;
+    void set_left_panel_visible(bool visible) noexcept { left_panel_visible_ = visible; }
+    bool left_panel_visible() const noexcept { return left_panel_visible_; }
 
     // Binds a NoteId (applies empty-note auto-Edit on newly bound notes) and syncs NoteEditorHost.
     void bind_note(const core::NoteStore& store, core::NoteId note_id);
@@ -111,6 +121,9 @@ public:
     void handle_capture_changed() noexcept;
     bool handle_mouse_wheel(const core::NoteStore& store, int x_px, int y_px, int wheel_delta);
     bool wants_hand_cursor(const core::NoteStore& store, int x_px, int y_px) const noexcept;
+    std::optional<NotePaneTooltipHit> hit_test_tooltip(const core::NoteStore& store,
+                                                       int x_px,
+                                                       int y_px) const;
 
     core::NoteId note_id() const noexcept;
     bool is_edit_mode() const noexcept;
@@ -126,12 +139,14 @@ public:
 
     const RECT& reload_button_rect_px() const noexcept { return btn_reload_px_; }
     const RECT& keep_button_rect_px() const noexcept { return btn_keep_px_; }
+    const RECT& left_panel_button_rect_px() const noexcept { return btn_left_panel_px_; }
     const RECT& mode_button_rect_px() const noexcept { return btn_mode_px_; }
     const RECT& chapters_button_rect_px() const noexcept { return btn_chapters_px_; }
 
 private:
     enum class PaneButton {
         None,
+        ToggleLeftPanel,
         ToggleMode,
         ToggleChapters,
         ReloadFromDisk,
@@ -155,6 +170,7 @@ private:
     void paint_scrollbar(HDC dc) const noexcept;
     void paint_chapters(HDC dc) const noexcept;
     void draw_button(HDC dc, const RECT& rc, std::wstring_view label, bool pressed) const noexcept;
+    void draw_icon_button(HDC dc, const RECT& rc, ClassicIcon icon, bool sunken) const noexcept;
 
     HWND parent_hwnd_ = nullptr;
     IDWriteFactory* dwrite_factory_ = nullptr;
@@ -165,6 +181,7 @@ private:
     core::NoteId note_id_ = core::kInvalidNoteId;
     bool edit_mode_ = false;
     bool chapters_collapsed_ = false;
+    bool left_panel_visible_ = true;
     float view_scroll_y_dip_ = 0.0f;
     float chapters_scroll_y_dip_ = 0.0f;
     std::wstring watcher_warning_;
@@ -194,6 +211,8 @@ private:
     RECT chapters_panel_px_{};
     bool show_chapters_panel_ = false;
     RECT header_px_{};
+    RECT header_title_px_{};
+    RECT btn_left_panel_px_{};
     RECT btn_mode_px_{};
     RECT btn_chapters_px_{};
     bool has_chapters_btn_ = false;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 namespace pin_notes::ui {
@@ -44,7 +45,8 @@ Win98ChromeMetrics win98_chrome_metrics(bool maximized) noexcept {
 core::MainWindowLayout compute_win98_main_layout(core::SizeDip client_dip,
                                                  core::NoteFormat format,
                                                  core::ChaptersVisibility chapters,
-                                                 bool maximized) noexcept {
+                                                 bool maximized,
+                                                 bool left_panel_collapsed) noexcept {
     const Win98ChromeMetrics cm = win98_chrome_metrics(maximized);
     const float inset = cm.outer_inset_dip;
     const core::SizeDip inner_dip{
@@ -55,6 +57,9 @@ core::MainWindowLayout compute_win98_main_layout(core::SizeDip client_dip,
     core::LayoutMetrics metrics{};
     metrics.title_bar_height = cm.title_strip_dip + cm.title_gap_dip;
     metrics.splitter_thickness = default_win98_theme().splitter_thickness_dip;
+    if (left_panel_collapsed) {
+        metrics.left_panel_width = 0.0f;
+    }
 
     core::MainWindowLayout layout =
         core::compute_main_layout(inner_dip, format, chapters, metrics);
@@ -136,14 +141,21 @@ std::array<ClassicCaptionButtonSpec, 6> compute_win98_caption_buttons(
     const Win98ChromeMetrics cm = win98_chrome_metrics(maximized);
 
     const RECT title_rc = to_win_rect(title_bar_dip, scale);
+    const std::int64_t title_top64 = static_cast<std::int64_t>(title_rc.top);
+    const std::int64_t title_bottom64 = static_cast<std::int64_t>(title_rc.bottom);
+    const std::int64_t title_h64 = std::max<std::int64_t>(0, title_bottom64 - title_top64);
+    constexpr std::int64_t kMaxInt = static_cast<std::int64_t>((std::numeric_limits<int>::max)());
     const int title_top = static_cast<int>(title_rc.top);
     const int title_bottom = static_cast<int>(title_rc.bottom);
-    const int title_h = std::max(0, title_bottom - title_top);
+    const int title_h = static_cast<int>(std::min(title_h64, kMaxInt));
     const int pad = std::max(1, dip_to_px(cm.button_pad_dip, scale));
-    const int btn_h = std::max(10, std::min(title_h - 2, dip_to_px(14.0f, scale)));
+    const int max_btn_h = std::max(0, title_h - 2);
+    const int btn_h = (max_btn_h > 0) ? std::min(max_btn_h, std::max(10, dip_to_px(14.0f, scale)))
+                                      : 0;
     const int sys_w = std::max(12, dip_to_px(16.0f, scale));
     const int close_gap = std::max(2, dip_to_px(2.0f, scale));
-    const int layer_gap = std::max(2, dip_to_px(2.0f, scale));
+    const int layer_gap = std::max(1, dip_to_px(1.0f, scale));
+    const int layer_group_gap = std::max(4, dip_to_px(4.0f, scale));
 
     // Match core::hit_test_chrome's resize border thickness so restored caption buttons
     // never overlap HTTOP / HTRIGHT on fractional DPI scales (125%, 175%, 225%, 275%, etc.).
@@ -165,41 +177,105 @@ std::array<ClassicCaptionButtonSpec, 6> compute_win98_caption_buttons(
         cursor_x = std::min(cursor_x, client_px.width - border_px);
     }
 
-    auto place_right = [&](std::size_t idx, int w, const wchar_t* label, bool active,
-                           int gap_after) noexcept {
+    auto place_right = [&](std::size_t idx, int w, bool active, int gap_after) noexcept {
         cursor_x -= w;
         buttons[idx] = ClassicCaptionButtonSpec{
             core::RectPx{cursor_x, by, w, btn_h},
-            label,
             active,
         };
         cursor_x -= gap_after;
     };
 
-    place_right(5, sys_w, L"", false, close_gap);  // Close
-    place_right(4, sys_w, L"", false, 0);          // Maximize
-    place_right(3, sys_w, L"", false, 0);          // Minimize
-
-    const float client_width_dip = static_cast<float>(client_px.width) / scale;
-    const bool compact_layers = use_compact_layer_buttons(client_width_dip);
-    cursor_x -= dip_to_px(compact_layers ? 4.0f : 6.0f, scale);
-    if (compact_layers) {
-        const int compact_w = std::max(14, dip_to_px(18.0f, scale));
-        place_right(2, compact_w, L"D", requested_layer == core::LayerMode::DesktopPinned,
-                    layer_gap);
-        place_right(1, compact_w, L"T", requested_layer == core::LayerMode::AlwaysOnTop,
-                    layer_gap);
-        place_right(0, compact_w, L"N", requested_layer == core::LayerMode::Normal, 0);
-    } else {
-        place_right(2, std::max(46, dip_to_px(54.0f, scale)), L"Desktop",
-                    requested_layer == core::LayerMode::DesktopPinned, layer_gap);
-        place_right(1, std::max(30, dip_to_px(36.0f, scale)), L"Top",
-                    requested_layer == core::LayerMode::AlwaysOnTop, layer_gap);
-        place_right(0, std::max(42, dip_to_px(48.0f, scale)), L"Normal",
-                    requested_layer == core::LayerMode::Normal, 0);
-    }
+    place_right(5, sys_w, false, close_gap);                                        // Close
+    place_right(4, sys_w, false, 0);                                                // Maximize
+    place_right(3, sys_w, false, layer_group_gap);                                  // Minimize
+    place_right(2, sys_w, requested_layer == core::LayerMode::DesktopPinned, layer_gap);
+    place_right(1, sys_w, requested_layer == core::LayerMode::AlwaysOnTop, layer_gap);
+    place_right(0, sys_w, requested_layer == core::LayerMode::Normal, 0);
 
     return buttons;
+}
+
+std::wstring_view win98_caption_button_tooltip(std::size_t index,
+                                               bool zoomed,
+                                               std::wstring_view close_text) noexcept {
+    switch (index) {
+        case 0:
+            return L"Layer: Normal (Ctrl+Shift+L)";
+        case 1:
+            return L"Layer: Always on Top (Ctrl+Shift+L)";
+        case 2:
+            return L"Layer: Desktop-Pinned (Ctrl+Shift+L)";
+        case 3:
+            return L"Minimize";
+        case 4:
+            return zoomed ? L"Restore" : L"Maximize";
+        case 5:
+            return close_text;
+        default:
+            return {};
+    }
+}
+
+void paint_win98_caption_buttons(HDC dc,
+                                 const std::array<ClassicCaptionButtonSpec, 6>& buttons,
+                                 int pressed_index,
+                                 bool zoomed,
+                                 float dpi_scale,
+                                 const ThemePalette& palette,
+                                 HBRUSH brush_chrome,
+                                 HPEN pen_hi,
+                                 HPEN pen_face,
+                                 HPEN pen_sh,
+                                 HPEN pen_dark) noexcept {
+    if (dc == nullptr) {
+        return;
+    }
+
+    for (std::size_t i = 0; i < buttons.size(); ++i) {
+        const ClassicCaptionButtonSpec& btn = buttons[i];
+        const RECT brc = to_win_rect(btn.rect);
+        if (brc.right <= brc.left || brc.bottom <= brc.top) {
+            continue;
+        }
+        const bool is_pressed = (pressed_index == static_cast<int>(i)) || btn.active;
+        ::FillRect(dc, &brc, brush_chrome);
+        draw_bevel(dc, brc, is_pressed, pen_hi, pen_face, pen_sh, pen_dark);
+
+        RECT lrc = brc;
+        if (is_pressed) {
+            ::OffsetRect(&lrc, 1, 1);
+        }
+
+        switch (i) {
+            case 0:
+            case 1:
+            case 2: {
+                const RECT inner{lrc.left + 2, lrc.top + 2, lrc.right - 2, lrc.bottom - 2};
+                const ClassicIcon icon = (i == 0) ? ClassicIcon::LayerNormal
+                                       : (i == 1) ? ClassicIcon::LayerTop
+                                                  : ClassicIcon::LayerDesktop;
+                draw_pixel_icon(dc, inner, icon, palette.text_primary, dpi_scale,
+                                palette.title_active_left);
+                break;
+            }
+            case 3:
+                draw_classic_caption_glyph(dc, lrc, ClassicCaptionGlyph::Minimize,
+                                           palette.text_primary, dpi_scale);
+                break;
+            case 4:
+                draw_classic_caption_glyph(
+                    dc, lrc, zoomed ? ClassicCaptionGlyph::Restore : ClassicCaptionGlyph::Maximize,
+                    palette.text_primary, dpi_scale);
+                break;
+            case 5:
+                draw_classic_caption_glyph(dc, lrc, ClassicCaptionGlyph::Close,
+                                           palette.text_primary, dpi_scale);
+                break;
+            default:
+                break;
+        }
+    }
 }
 
 void draw_bevel(HDC dc,
@@ -345,6 +421,265 @@ void draw_classic_caption_glyph(HDC dc,
                 fill_clipped(x + (6 - row) * u, ry, x + (8 - row) * u, ry + u);
             }
             break;
+        }
+    }
+
+    ::SetDCBrushColor(dc, prev_color);
+}
+
+void draw_pixel_icon(HDC dc,
+                     const RECT& rc,
+                     ClassicIcon icon,
+                     COLORREF primary_ink,
+                     float dpi_scale,
+                     COLORREF accent_color) noexcept {
+    if (dc == nullptr) {
+        return;
+    }
+    const std::int64_t rw64 = static_cast<std::int64_t>(rc.right) - static_cast<std::int64_t>(rc.left);
+    const std::int64_t rh64 = static_cast<std::int64_t>(rc.bottom) - static_cast<std::int64_t>(rc.top);
+    if (rw64 <= 0 || rh64 <= 0) {
+        return;
+    }
+    constexpr std::int64_t kMaxInt = static_cast<std::int64_t>((std::numeric_limits<int>::max)());
+    const int rw = static_cast<int>(std::min(rw64, kMaxInt));
+    const int rh = static_cast<int>(std::min(rh64, kMaxInt));
+
+    static constexpr const char* kLayerNormal[9] = {
+        "...######.",
+        "...#....#.",
+        ".######.#.",
+        ".#....#.#.",
+        ".#....###.",
+        ".#....#...",
+        ".######...",
+        "..........",
+        "..........",
+    };
+    static constexpr const char* kLayerTop[9] = {
+        ".########.",
+        "..........",
+        "....##....",
+        "...####...",
+        "..######..",
+        "....##....",
+        "....##....",
+        "....##....",
+        "..........",
+    };
+    static constexpr const char* kLayerDesktop[9] = {
+        ".########.",
+        ".#bbbbbb#.",
+        ".#b....b#.",
+        ".#b....b#.",
+        ".########.",
+        "....##....",
+        "..######..",
+        "..........",
+        "..........",
+    };
+    static constexpr const char* kSearch[12] = {
+        "............",
+        "...####.....",
+        "..#....#....",
+        ".#......#...",
+        ".#......#...",
+        ".#......#...",
+        "..#....#....",
+        "...####.#...",
+        "........##..",
+        ".........##.",
+        "..........#.",
+        "............",
+    };
+    static constexpr const char* kEditPencil[12] = {
+        "............",
+        "........##..",
+        ".......####.",
+        "......##.##.",
+        ".....##.##..",
+        "....##.##...",
+        "...##.##....",
+        "..##.##.....",
+        "..####......",
+        ".###........",
+        ".##.........",
+        "............",
+    };
+    static constexpr const char* kViewPage[12] = {
+        "..#######...",
+        "..#.....##..",
+        "..#.##...#..",
+        "..#......#..",
+        "..#.####.#..",
+        "..#......#..",
+        "..#.####.#..",
+        "..#......#..",
+        "..#.##...#..",
+        "..#......#..",
+        "..########..",
+        "............",
+    };
+    static constexpr const char* kLeftPanel[12] = {
+        "............",
+        ".##########.",
+        ".#bb#.....#.",
+        ".#bb#..#..#.",
+        ".#bb#.#...#.",
+        ".#bb#..#..#.",
+        ".#bb#.....#.",
+        ".#bb#.....#.",
+        ".#bb#.....#.",
+        ".##########.",
+        "............",
+        "............",
+    };
+    static constexpr const char* kChapters[12] = {
+        "............",
+        ".#########..",
+        ".#########..",
+        "............",
+        "...#######..",
+        "...#######..",
+        "............",
+        ".....#####..",
+        ".....#####..",
+        "............",
+        "...#######..",
+        "............",
+    };
+    static constexpr const char* kLockOpen[10] = {
+        "....####..",
+        "...#....#.",
+        "........#.",
+        ".########.",
+        ".#......#.",
+        ".#..##..#.",
+        ".#......#.",
+        ".########.",
+        "..........",
+        "..........",
+    };
+    static constexpr const char* kLockClosed[10] = {
+        "...####...",
+        "..#....#..",
+        "..#....#..",
+        ".########.",
+        ".###..###.",
+        ".###..###.",
+        ".########.",
+        ".########.",
+        "..........",
+        "..........",
+    };
+
+    const char* const* rows = nullptr;
+    int grid_w = 0;
+    int grid_h = 0;
+    switch (icon) {
+        case ClassicIcon::LayerNormal:
+            rows = kLayerNormal;
+            grid_w = 10;
+            grid_h = 9;
+            break;
+        case ClassicIcon::LayerTop:
+            rows = kLayerTop;
+            grid_w = 10;
+            grid_h = 9;
+            break;
+        case ClassicIcon::LayerDesktop:
+            rows = kLayerDesktop;
+            grid_w = 10;
+            grid_h = 9;
+            break;
+        case ClassicIcon::Search:
+            rows = kSearch;
+            grid_w = 12;
+            grid_h = 12;
+            break;
+        case ClassicIcon::EditPencil:
+            rows = kEditPencil;
+            grid_w = 12;
+            grid_h = 12;
+            break;
+        case ClassicIcon::ViewPage:
+            rows = kViewPage;
+            grid_w = 12;
+            grid_h = 12;
+            break;
+        case ClassicIcon::LeftPanel:
+            rows = kLeftPanel;
+            grid_w = 12;
+            grid_h = 12;
+            break;
+        case ClassicIcon::Chapters:
+            rows = kChapters;
+            grid_w = 12;
+            grid_h = 12;
+            break;
+        case ClassicIcon::LockOpen:
+            rows = kLockOpen;
+            grid_w = 10;
+            grid_h = 10;
+            break;
+        case ClassicIcon::LockClosed:
+            rows = kLockClosed;
+            grid_w = 10;
+            grid_h = 10;
+            break;
+    }
+    if (rows == nullptr || grid_w <= 0 || grid_h <= 0) {
+        return;
+    }
+
+    const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
+    const int max_u = std::clamp(std::min(rw / grid_w, rh / grid_h), 1,
+                                 std::numeric_limits<int>::max() / 16);
+    const int u = std::clamp(dip_to_px(1.0f, scale), 1, max_u);
+
+    const int draw_w = grid_w * u;
+    const int draw_h = grid_h * u;
+    const int origin_x = static_cast<int>(rc.left) + (rw - draw_w) / 2;
+    const int origin_y = static_cast<int>(rc.top) + (rh - draw_h) / 2;
+
+    HBRUSH dc_brush = static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
+    const COLORREF prev_color = ::SetDCBrushColor(dc, primary_ink);
+    COLORREF active_color = primary_ink;
+
+    for (int y = 0; y < grid_h; ++y) {
+        const int py0 = std::clamp(origin_y + y * u, static_cast<int>(rc.top),
+                                   static_cast<int>(rc.bottom));
+        const int py1 = std::clamp(origin_y + (y + 1) * u, static_cast<int>(rc.top),
+                                   static_cast<int>(rc.bottom));
+        if (py1 <= py0) {
+            continue;
+        }
+        const char* row = rows[y];
+        int x = 0;
+        while (x < grid_w) {
+            const char ch = row[x];
+            if (ch != '#' && ch != 'b') {
+                ++x;
+                continue;
+            }
+            int run_end = x + 1;
+            while (run_end < grid_w && row[run_end] == ch) {
+                ++run_end;
+            }
+            const COLORREF target_color = (ch == 'b') ? accent_color : primary_ink;
+            if (target_color != active_color) {
+                ::SetDCBrushColor(dc, target_color);
+                active_color = target_color;
+            }
+            const int px0 = std::clamp(origin_x + x * u, static_cast<int>(rc.left),
+                                       static_cast<int>(rc.right));
+            const int px1 = std::clamp(origin_x + run_end * u, static_cast<int>(rc.left),
+                                       static_cast<int>(rc.right));
+            if (px1 > px0) {
+                const RECT fill_rc{px0, py0, px1, py1};
+                ::FillRect(dc, &fill_rc, dc_brush);
+            }
+            x = run_end;
         }
     }
 

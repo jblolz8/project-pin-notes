@@ -66,7 +66,6 @@ using pin_notes::ui::dip_to_px;
 using pin_notes::ui::draw_classic_caption_glyph;
 using pin_notes::ui::draw_classic_window_frame;
 using pin_notes::ui::to_win_rect;
-using pin_notes::ui::use_compact_layer_buttons;
 using pin_notes::ui::win98_chrome_metrics;
 
 constexpr COLORREF kBgColor = RGB(212, 208, 200);
@@ -223,36 +222,32 @@ template <typename WindowT>
 void verify_title_buttons_and_hit_test(pin_notes::test::TestContext& _ctx,
                                        const WindowT& win,
                                        const RectDip& title_bar_dip,
-                                       float scale,
-                                       bool expect_compact_labels) {
+                                       float scale) {
     const HWND hwnd = win.hwnd();
     const RECT title_rc = to_win_rect(title_bar_dip, scale);
 
-    if (expect_compact_labels) {
-        CHECK(std::wstring_view(win.title_button_label(0)) == L"N");
-        CHECK(std::wstring_view(win.title_button_label(1)) == L"T");
-        CHECK(std::wstring_view(win.title_button_label(2)) == L"D");
-    } else {
-        CHECK(std::wstring_view(win.title_button_label(0)) == L"Normal");
-        CHECK(std::wstring_view(win.title_button_label(1)) == L"Top");
-        CHECK(std::wstring_view(win.title_button_label(2)) == L"Desktop");
-    }
-
+    const int expected_w = std::max(12, dip_to_px(16.0f, scale));
     std::array<RectPx, 6> rects{};
     for (std::size_t i = 0; i < rects.size(); ++i) {
         rects[i] = win.title_button_rect_px(i);
-        CHECK(rects[i].width > 0);
+        CHECK_EQ(rects[i].width, expected_w);
         CHECK(rects[i].height > 0);
+        CHECK_EQ(rects[i].height, rects[0].height);
         CHECK(rects[i].x >= static_cast<int>(title_rc.left));
         CHECK(rects[i].y >= static_cast<int>(title_rc.top));
         CHECK(rects[i].x + rects[i].width <= static_cast<int>(title_rc.right));
         CHECK(rects[i].y + rects[i].height <= static_cast<int>(title_rc.bottom));
     }
 
-    // Strict left-to-right non-overlap, 0px Min/Max gap, >= 2px gap before Close, icon clearance.
+    // Strict left-to-right non-overlap, 1px layer gaps, >= 4px before Min, 0px Min/Max gap, >= 2px gap before Close.
     for (std::size_t i = 0; i + 1 < rects.size(); ++i) {
         CHECK(rects[i].x + rects[i].width <= rects[i + 1].x);
     }
+    const int expected_layer_gap = std::max(1, dip_to_px(1.0f, scale));
+    const int expected_min_group_gap = std::max(4, dip_to_px(4.0f, scale));
+    CHECK_EQ(rects[1].x - (rects[0].x + rects[0].width), expected_layer_gap);
+    CHECK_EQ(rects[2].x - (rects[1].x + rects[1].width), expected_layer_gap);
+    CHECK(rects[3].x - (rects[2].x + rects[2].width) >= expected_min_group_gap);
     CHECK_EQ(rects[3].x + rects[3].width, rects[4].x);
     CHECK(rects[5].x - (rects[4].x + rects[4].width) >= 2);
     CHECK(rects[0].x >=
@@ -464,16 +459,8 @@ TEST(SlicePolishA_ThemeClassicChrome, BUG002_CaptionGlyphExtremeDpiSignedOverflo
     }
 }
 
-TEST(SlicePolishA_ChromeHitTest, CompactThresholdBoundariesAndLiveWindowNcHitTestAcrossSizes) {
-    // 1. Pure threshold helper boundaries.
-    CHECK(use_compact_layer_buttons(std::nextafter(420.0f, 0.0f)));
-    CHECK(!use_compact_layer_buttons(420.0f));
-    CHECK(use_compact_layer_buttons(-0.0f));
-    CHECK(use_compact_layer_buttons(-std::numeric_limits<float>::infinity()));
-    CHECK(!use_compact_layer_buttons(std::numeric_limits<float>::infinity()));
-    CHECK(use_compact_layer_buttons(std::numeric_limits<float>::quiet_NaN()));
-
-    // 2. Arrange hidden MainWindow & PopOutWindow inside isolated temp directory.
+TEST(SlicePolishA_ChromeHitTest, UniformIconCaptionButtonsAndLiveWindowNcHitTestAcrossSizes) {
+    // 1. Arrange hidden MainWindow & PopOutWindow inside isolated temp directory.
     ScopedTempDir tmp(L"PolishA_HitTest");
     REQUIRE(tmp.valid());
     const std::wstring appdata = tmp.create_subdir(L"appdata");
@@ -523,7 +510,7 @@ TEST(SlicePolishA_ChromeHitTest, CompactThresholdBoundariesAndLiveWindowNcHitTes
         const MainWindowLayout layout =
             compute_win98_main_layout(client_dip, fmt, chap, zoomed);
 
-        verify_title_buttons_and_hit_test(_ctx, main_win, layout.title_bar, actual_scale, false);
+        verify_title_buttons_and_hit_test(_ctx, main_win, layout.title_bar, actual_scale);
     }
 
     // 4. Sweep PopOutWindow at {300x220, 419x260, 420x260, 520x360} DIP.
@@ -555,13 +542,11 @@ TEST(SlicePolishA_ChromeHitTest, CompactThresholdBoundariesAndLiveWindowNcHitTes
         const PopOutWindowLayout layout =
             compute_win98_popout_layout(client_dip, fmt, chap, zoomed);
 
-        const bool expect_compact = (target_dip.width < 420.0f);
-        verify_title_buttons_and_hit_test(_ctx, *pop, layout.title_bar, actual_scale,
-                                          expect_compact);
+        verify_title_buttons_and_hit_test(_ctx, *pop, layout.title_bar, actual_scale);
     }
 }
 
-TEST(SlicePolishA_ChromeHitTest, PopOutThresholdCrossingStaleCaptureDoesNotMisTriggerLayerSwitch) {
+TEST(SlicePolishA_ChromeHitTest, PopOutResizeStaleCaptureDoesNotMisTriggerLayerSwitch) {
     // Arrange
     ScopedTempDir tmp(L"PolishA_StaleCap");
     REQUIRE(tmp.valid());
@@ -579,34 +564,35 @@ TEST(SlicePolishA_ChromeHitTest, PopOutThresholdCrossingStaleCaptureDoesNotMisTr
     WindowCleanupGuard cleanup{coord, main_win};
     CHECK(::IsWindowVisible(main_win.hwnd()) == FALSE);
 
-    PopOutWindowState pop_state{note_id, LayerMode::Normal, WindowBounds{120, 120, 420, 260}, false};
+    PopOutWindowState pop_state{note_id, LayerMode::Normal, WindowBounds{120, 120, 520, 260}, false};
     PopOutWindow* pop = coord.open_or_focus_popout(note_id, &pop_state, false);
     REQUIRE(pop != nullptr && pop->hwnd() != nullptr);
 
     const float scale = query_dpi_scale(pop->hwnd());
-    CHECK(::SetWindowPos(pop->hwnd(), nullptr, 0, 0, dip_to_px(420.0f, scale),
+    CHECK(::SetWindowPos(pop->hwnd(), nullptr, 0, 0, dip_to_px(520.0f, scale),
                          dip_to_px(260.0f, scale),
                          SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE);
     CHECK(::IsWindowVisible(pop->hwnd()) == FALSE);
     CHECK_EQ(pop->layer_mode(), LayerMode::Normal);
-    CHECK(std::wstring_view(pop->title_button_label(0)) == L"Normal");
-    CHECK(std::wstring_view(pop->title_button_label(1)) == L"Top");
-    CHECK(std::wstring_view(pop->title_button_label(2)) == L"Desktop");
+    const int expected_w = std::max(12, dip_to_px(16.0f, scale));
+    CHECK_EQ(pop->title_button_rect_px(0).width, expected_w);
+    CHECK_EQ(pop->title_button_rect_px(1).width, expected_w);
+    CHECK_EQ(pop->title_button_rect_px(2).width, expected_w);
 
     const RectPx old_desktop_rc = pop->title_button_rect_px(2);
     REQUIRE(!old_desktop_rc.empty());
     const int old_cx = old_desktop_rc.x + old_desktop_rc.width / 2;
     const int old_cy = old_desktop_rc.y + old_desktop_rc.height / 2;
 
-    // Act — Press on full-width Desktop button, resize below 420 DIP threshold, release at stale coords.
+    // Act — Press on Desktop icon button, shrink window width, release at stale pre-resize coords.
     ::SendMessageW(pop->hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(old_cx, old_cy));
-    CHECK(::SetWindowPos(pop->hwnd(), nullptr, 0, 0, dip_to_px(419.0f, scale),
+    CHECK(::SetWindowPos(pop->hwnd(), nullptr, 0, 0, dip_to_px(340.0f, scale),
                          dip_to_px(260.0f, scale),
                          SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE);
 
-    CHECK(std::wstring_view(pop->title_button_label(0)) == L"N");
-    CHECK(std::wstring_view(pop->title_button_label(1)) == L"T");
-    CHECK(std::wstring_view(pop->title_button_label(2)) == L"D");
+    CHECK_EQ(pop->title_button_rect_px(0).width, expected_w);
+    CHECK_EQ(pop->title_button_rect_px(1).width, expected_w);
+    CHECK_EQ(pop->title_button_rect_px(2).width, expected_w);
 
     ::SendMessageW(pop->hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(old_cx, old_cy));
 
@@ -614,7 +600,7 @@ TEST(SlicePolishA_ChromeHitTest, PopOutThresholdCrossingStaleCaptureDoesNotMisTr
     CHECK_EQ(pop->layer_mode(), LayerMode::Normal);
     CHECK(::IsWindowVisible(pop->hwnd()) == FALSE);
 
-    // Act — Click current compact 'D' button center.
+    // Act — Click current Desktop icon button center.
     const RectPx new_desktop_rc = pop->title_button_rect_px(2);
     REQUIRE(!new_desktop_rc.empty());
     const int new_cx = new_desktop_rc.x + new_desktop_rc.width / 2;
@@ -764,7 +750,7 @@ TEST(SlicePolishA_ChromeHitTest,
         CHECK_EQ(title_bar_max.x, 0.0f);
         CHECK_EQ(title_bar_max.y, 0.0f);
         CHECK_EQ(title_bar_max.height, 18.0f);
-        verify_title_buttons_and_hit_test(_ctx, win, title_bar_max, scale, false);
+        verify_title_buttons_and_hit_test(_ctx, win, title_bar_max, scale);
 
         // Offscreen DIB paint must draw Restore glyph ink strictly inside Maximize/Restore button 4.
         DibCanvas canvas(cw, ch);
@@ -811,7 +797,7 @@ TEST(SlicePolishA_ChromeHitTest,
         CHECK_EQ(title_bar_rest.x, 4.0f);
         CHECK_EQ(title_bar_rest.y, 4.0f);
         CHECK_EQ(title_bar_rest.height, 18.0f);
-        verify_title_buttons_and_hit_test(_ctx, win, title_bar_rest, scale, false);
+        verify_title_buttons_and_hit_test(_ctx, win, title_bar_rest, scale);
     };
 
     verify_maximized_cycle(main_win, true);

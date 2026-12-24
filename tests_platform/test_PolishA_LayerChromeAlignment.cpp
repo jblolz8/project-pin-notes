@@ -68,7 +68,6 @@ using pin_notes::ui::draw_classic_caption_glyph;
 using pin_notes::ui::draw_classic_window_frame;
 using pin_notes::ui::kNotePagePaddingXDip;
 using pin_notes::ui::kNotePagePaddingYDip;
-using pin_notes::ui::use_compact_layer_buttons;
 using pin_notes::ui::win98_chrome_metrics;
 
 constexpr COLORREF kBgColor = RGB(212, 208, 200);
@@ -310,15 +309,7 @@ TEST(SlicePolishA_ThemeClassicChrome, Experience11MetricsCompactHelperOuterFrame
     CHECK_EQ(maximized.title_gap_dip, 1.0f);
     CHECK_EQ(maximized.caption_height_dip, 18);
 
-    // 2. Shared compact layer-button threshold helper.
-    CHECK(use_compact_layer_buttons(0.0f));
-    CHECK(use_compact_layer_buttons(300.0f));
-    CHECK(use_compact_layer_buttons(419.0f));
-    CHECK(!use_compact_layer_buttons(420.0f));
-    CHECK(!use_compact_layer_buttons(960.0f));
-    CHECK(use_compact_layer_buttons(std::numeric_limits<float>::quiet_NaN()));
-
-    // 3. Outer Classic window frame bevel polarity:
+    // 2. Outer Classic window frame bevel polarity:
     //    outer TL #D4D0C8, inner TL #FFFFFF, inner BR #808080, outer BR #404040.
     {
         DibCanvas canvas(24, 24);
@@ -524,22 +515,26 @@ TEST(SlicePolishA_MainAndPopOut, CtrlNAutoEditAndNarrowPopOutCompactButtonsAndCa
     CHECK(main_win.note_pane().editor_host().is_visible());
     CHECK(::IsWindowVisible(main_win.hwnd()) == FALSE);
 
-    // Verify MainWindow caption button spacing: 0px between Min(3) & Max(4), 2px before Close(5),
-    // and full Normal/Top/Desktop labels at >= 420 DIP width.
-    CHECK(std::wstring_view(main_win.title_button_label(0)) == L"Normal");
-    CHECK(std::wstring_view(main_win.title_button_label(1)) == L"Top");
-    CHECK(std::wstring_view(main_win.title_button_label(2)) == L"Desktop");
-
+    // Verify MainWindow caption button spacing: uniform 16x14 icon buttons for all 6 slots,
+    // 1px gap between layer buttons, >= 4px before Min, 0px between Min(3) & Max(4), >= 2px before Close(5).
+    const auto mw_l0 = main_win.title_button_rect_px(0);
+    const auto mw_l1 = main_win.title_button_rect_px(1);
+    const auto mw_l2 = main_win.title_button_rect_px(2);
     const auto mw_min = main_win.title_button_rect_px(3);
     const auto mw_max = main_win.title_button_rect_px(4);
     const auto mw_cls = main_win.title_button_rect_px(5);
+    CHECK_EQ(mw_l0.width, mw_min.width);
+    CHECK_EQ(mw_l1.width, mw_min.width);
+    CHECK_EQ(mw_l2.width, mw_min.width);
+    CHECK_EQ(mw_l0.height, mw_min.height);
+    CHECK(mw_min.x - (mw_l2.x + mw_l2.width) >= 4);
     CHECK_EQ(mw_min.x + mw_min.width, mw_max.x);           // 0px gap between Min & Max
     CHECK(mw_cls.x - (mw_max.x + mw_max.width) >= 2);      // >= 2px gap before Close
     CHECK_EQ(mw_min.width, mw_max.width);
     CHECK_EQ(mw_max.width, mw_cls.width);
     CHECK_EQ(mw_min.height, mw_cls.height);
 
-    // 2. Narrow PopOutWindow (< 420 DIP) switches to compact N/T/D buttons and paints cleanly.
+    // 2. Narrow PopOutWindow (340 DIP) uses uniform 16x14 icon buttons and paints cleanly.
     PopOutWindowState narrow_state{
         initial_id, LayerMode::DesktopPinned, WindowBounds{120, 120, 340, 280}, false};
     PopOutWindow* pop = coord.open_or_focus_popout(initial_id, &narrow_state, false);
@@ -547,17 +542,19 @@ TEST(SlicePolishA_MainAndPopOut, CtrlNAutoEditAndNarrowPopOutCompactButtonsAndCa
     CHECK(::IsWindowVisible(pop->hwnd()) == FALSE);
     CHECK_EQ(pop->layer_mode(), LayerMode::DesktopPinned);
 
-    CHECK(std::wstring_view(pop->title_button_label(0)) == L"N");
-    CHECK(std::wstring_view(pop->title_button_label(1)) == L"T");
-    CHECK(std::wstring_view(pop->title_button_label(2)) == L"D");
-
+    const auto pop_l0 = pop->title_button_rect_px(0);
+    const auto pop_l1 = pop->title_button_rect_px(1);
+    const auto pop_l2 = pop->title_button_rect_px(2);
     const auto pop_min = pop->title_button_rect_px(3);
     const auto pop_max = pop->title_button_rect_px(4);
     const auto pop_cls = pop->title_button_rect_px(5);
+    CHECK_EQ(pop_l0.width, pop_min.width);
+    CHECK_EQ(pop_l1.width, pop_min.width);
+    CHECK_EQ(pop_l2.width, pop_min.width);
     CHECK_EQ(pop_min.x + pop_min.width, pop_max.x);        // 0px gap between Min & Max
     CHECK(pop_cls.x - (pop_max.x + pop_max.width) >= 2);   // >= 2px gap before Close
 
-    // Offscreen DIB paint smoke on narrow compact Pop-Out.
+    // Offscreen DIB paint smoke on narrow Pop-Out.
     {
         DibCanvas dib(340, 280);
         REQUIRE(dib.valid());
@@ -573,12 +570,12 @@ TEST(SlicePolishA_MainAndPopOut, CtrlNAutoEditAndNarrowPopOutCompactButtonsAndCa
         CHECK(non_black > 500u);
     }
 
-    // 3. Resizing PopOutWindow to >= 420 DIP restores full Normal/Top/Desktop labels!
+    // 3. Resizing PopOutWindow to 480 DIP preserves uniform 16x14 icon buttons cleanly.
     ::SetWindowPos(pop->hwnd(), nullptr, 0, 0, 480, 320,
                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    CHECK(std::wstring_view(pop->title_button_label(0)) == L"Normal");
-    CHECK(std::wstring_view(pop->title_button_label(1)) == L"Top");
-    CHECK(std::wstring_view(pop->title_button_label(2)) == L"Desktop");
+    CHECK_EQ(pop->title_button_rect_px(0).width, pop->title_button_rect_px(3).width);
+    CHECK_EQ(pop->title_button_rect_px(1).width, pop->title_button_rect_px(3).width);
+    CHECK_EQ(pop->title_button_rect_px(2).width, pop->title_button_rect_px(3).width);
 
     coord.close_all_popouts();
     main_win.destroy();

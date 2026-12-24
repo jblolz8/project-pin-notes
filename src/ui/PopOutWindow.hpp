@@ -5,6 +5,7 @@
 #include "core/NoteTypes.hpp"
 #include "platform/Win32Handles.hpp"
 #include "platform/WindowLayerManager.hpp"
+#include "ui/ClassicInfoTip.hpp"
 #include "ui/NotePaneView.hpp"
 #include "ui/Theme.hpp"
 
@@ -84,11 +85,10 @@ public:
     NotePaneView& note_pane() noexcept { return note_pane_; }
     const NotePaneView& note_pane() const noexcept { return note_pane_; }
     bool is_in_dispatch() const noexcept { return dispatch_depth_ > 0; }
-    const wchar_t* title_button_label(std::size_t index) const noexcept {
-        return (index < title_buttons_.size()) ? title_buttons_[index].label : L"";
-    }
+    ClassicInfoTip& info_tip() noexcept { return info_tip_; }
+    const ClassicInfoTip& info_tip() const noexcept { return info_tip_; }
     core::RectPx title_button_rect_px(std::size_t index) const noexcept {
-        return (index < title_buttons_.size()) ? title_buttons_[index].rect : core::RectPx{};
+        return (index < caption_buttons_.size()) ? caption_buttons_[index].rect : core::RectPx{};
     }
 
 private:
@@ -102,13 +102,6 @@ private:
         Maximize = 4,
         Close = 5,
         Count = 6,
-    };
-
-    struct TitleButton {
-        TitleButtonId id = TitleButtonId::LayerNormal;
-        core::RectPx rect{};
-        const wchar_t* label = L"";
-        bool active = false;
     };
 
     struct DispatchGuard {
@@ -139,6 +132,7 @@ private:
 
     int hit_title_button(int x_px, int y_px) const noexcept;
     void trigger_title_button(TitleButtonId id);
+    void update_hover_tooltip(int x_px, int y_px);
 
     void request_close();
     bool action_save_note();
@@ -157,14 +151,17 @@ private:
 
     UINT taskbar_created_msg_ = 0;
     bool active_ = true;
+    bool tracking_mouse_leave_ = false;
     int pressed_title_button_ = -1;
     int dispatch_depth_ = 0;
 
     platform::WindowLayerManager layer_manager_{nullptr, false};
     core::SubscriptionId store_sub_id_ = core::kInvalidSubscriptionId;
     NotePaneView note_pane_{};
+    ClassicInfoTip info_tip_{};
 
-    std::array<TitleButton, static_cast<std::size_t>(TitleButtonId::Count)> title_buttons_{};
+    std::array<ClassicCaptionButtonSpec, static_cast<std::size_t>(TitleButtonId::Count)>
+        caption_buttons_{};
     std::array<core::RectPx, static_cast<std::size_t>(TitleButtonId::Count)>
         interactive_caption_rects_{};
 

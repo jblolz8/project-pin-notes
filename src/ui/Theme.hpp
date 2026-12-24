@@ -13,6 +13,8 @@
 #include <d2d1.h>
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace pin_notes::ui {
@@ -20,8 +22,6 @@ namespace pin_notes::ui {
 inline constexpr float kMinBaseBodyFontDip = 16.0f;
 inline constexpr float kNotePagePaddingXDip = 16.0f;
 inline constexpr float kNotePagePaddingYDip = 12.0f;
-// TODO: replace compact N/T/D layer buttons with icons
-inline constexpr float kCompactLayerButtonsThresholdDip = 420.0f;
 
 // Tunable default user-facing copy constants for DEC-013 and DEC-014.
 inline constexpr std::wstring_view kDefaultWatcherCapWarningText =
@@ -120,7 +120,8 @@ Win98ChromeMetrics win98_chrome_metrics(bool maximized) noexcept;
 core::MainWindowLayout compute_win98_main_layout(core::SizeDip client_dip,
                                                  core::NoteFormat format,
                                                  core::ChaptersVisibility chapters,
-                                                 bool maximized) noexcept;
+                                                 bool maximized,
+                                                 bool left_panel_collapsed = false) noexcept;
 
 // Computes 2-panel Pop-Out Window geometry with Win98 outer frame inset, delegating to core::compute_popout_layout.
 core::PopOutWindowLayout compute_win98_popout_layout(core::SizeDip client_dip,
@@ -140,20 +141,28 @@ enum class ClassicCaptionGlyph {
     Close,
 };
 
+enum class ClassicIcon : std::uint8_t {
+    LayerNormal,
+    LayerTop,
+    LayerDesktop,
+    Search,
+    EditPencil,
+    ViewPage,
+    LeftPanel,
+    Chapters,
+    LockOpen,
+    LockClosed,
+};
+
 struct ClassicCaptionButtonSpec {
     core::RectPx rect{};
-    const wchar_t* label = L"";
     bool active = false;
 };
 
-// TODO: replace compact N/T/D layer buttons with icons
-constexpr bool use_compact_layer_buttons(float client_width_dip) noexcept {
-    return !(client_width_dip >= kCompactLayerButtonsThresholdDip);
-}
-
 // Computes pixel-aligned Win98 Classic title-bar buttons in canonical order:
 //   [0]=LayerNormal, [1]=LayerTop, [2]=LayerDesktop, [3]=Minimize, [4]=Maximize, [5]=Close.
-// Ensures restored buttons stay strictly clear of HTTOP/HTRIGHT resize borders across DPI scales.
+// All 6 buttons are uniform 16x14 DIP icon buttons; ensures restored buttons stay strictly clear
+// of HTTOP/HTRIGHT resize borders across DPI scales.
 std::array<ClassicCaptionButtonSpec, 6> compute_win98_caption_buttons(
     const core::RectDip& title_bar_dip,
     core::SizePx client_px,
@@ -161,6 +170,24 @@ std::array<ClassicCaptionButtonSpec, 6> compute_win98_caption_buttons(
     bool maximized,
     int resize_border_dip,
     core::LayerMode requested_layer) noexcept;
+
+// Paints all 6 Win98 Classic title-bar buttons (3 Layer Mode icons + Minimize/Maximize/Close).
+void paint_win98_caption_buttons(HDC dc,
+                                 const std::array<ClassicCaptionButtonSpec, 6>& buttons,
+                                 int pressed_index,
+                                 bool zoomed,
+                                 float dpi_scale,
+                                 const ThemePalette& palette,
+                                 HBRUSH brush_chrome,
+                                 HPEN pen_hi,
+                                 HPEN pen_face,
+                                 HPEN pen_sh,
+                                 HPEN pen_dark) noexcept;
+
+// Returns canonical hover tooltip text for title-bar button slot index 0..5.
+std::wstring_view win98_caption_button_tooltip(std::size_t index,
+                                               bool zoomed,
+                                               std::wstring_view close_text) noexcept;
 
 // Authentic Win98 2px 3D bevel drawing (EDGE_SUNKEN when sunken == true, EDGE_RAISED otherwise).
 void draw_bevel(HDC dc,
@@ -186,6 +213,15 @@ void draw_classic_caption_glyph(HDC dc,
                                 ClassicCaptionGlyph glyph,
                                 COLORREF color,
                                 float dpi_scale = 1.0f) noexcept;
+
+// Zero-alloc pixel-crisp Classic icon renderer using DC_BRUSH + integer pixel step centered and
+// strictly clipped inside `rc`.
+void draw_pixel_icon(HDC dc,
+                     const RECT& rc,
+                     ClassicIcon icon,
+                     COLORREF primary_ink,
+                     float dpi_scale,
+                     COLORREF accent_color = RGB(10, 36, 106)) noexcept;
 
 // Stepped horizontal gradient fill for classic Win98 active/inactive title bars.
 void fill_horizontal_gradient(HDC dc,

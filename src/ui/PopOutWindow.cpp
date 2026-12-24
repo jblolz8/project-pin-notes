@@ -129,6 +129,8 @@ bool PopOutWindow::create(HINSTANCE instance,
     reload_titlebar_icon(initial_scale);
     ensure_dc_render_target();
 
+    (void)info_tip_.create(instance_, &coordinator_.font_loader(), &coordinator_.theme());
+
     if (!note_pane_.create(hwnd_, coordinator_.dwrite_factory(), &coordinator_.font_loader(),
                            &coordinator_.theme(), initial_scale, kEditorControlId)) {
         destroy();
@@ -195,6 +197,8 @@ void PopOutWindow::destroy() noexcept {
         coordinator_.store().unsubscribe(store_sub_id_);
         store_sub_id_ = core::kInvalidSubscriptionId;
     }
+    info_tip_.destroy();
+    tracking_mouse_leave_ = false;
     note_pane_.destroy();
     if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
         last_bounds_ = capture_normal_window_bounds(hwnd_);
@@ -385,18 +389,12 @@ void PopOutWindow::recompute_layout(bool defer_children) {
     const core::PopOutWindowLayout layout =
         compute_win98_popout_layout(client_dip, fmt, chap_vis, zoomed);
 
-    // Title bar buttons (eXperience11 Classic: 16x14 caption buttons, 0px Min/Max gap, 2px before Close).
-    const auto specs = compute_win98_caption_buttons(
+    // Title bar buttons (eXperience11 Classic: uniform 16x14 icon buttons).
+    caption_buttons_ = compute_win98_caption_buttons(
         layout.title_bar, core::SizePx{width, height}, scale, zoomed, kResizeBorderDip,
         layer_manager_.requested_layer());
-    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
-        title_buttons_[i] = TitleButton{
-            static_cast<TitleButtonId>(i),
-            specs[i].rect,
-            specs[i].label,
-            specs[i].active,
-        };
-        interactive_caption_rects_[i] = title_buttons_[i].rect;
+    for (std::size_t i = 0; i < caption_buttons_.size(); ++i) {
+        interactive_caption_rects_[i] = caption_buttons_[i].rect;
     }
 
     HDWP hdwp = defer_children ? ::BeginDeferWindowPos(1) : nullptr;
@@ -428,6 +426,9 @@ void PopOutWindow::handle_store_event(const core::NoteEvent& ev) {
         return;
     }
 
+    if (ev.kind != core::NoteEventKind::NoteContentChanged) {
+        info_tip_.hide();
+    }
     note_pane_.on_note_store_event(coordinator_.store(), ev);
     if (note_pane_.note_id() == core::kInvalidNoteId) {
         destroy();
@@ -475,47 +476,18 @@ void PopOutWindow::paint_title_bar(HDC dc,
                                  : dip_to_px(4.0f, scale));
     text_rc.right = std::max<LONG>(
         text_rc.left,
-        static_cast<LONG>(title_buttons_[static_cast<std::size_t>(TitleButtonId::LayerNormal)].rect.x -
-                          dip_to_px(4.0f, scale)));
+        static_cast<LONG>(
+            caption_buttons_[static_cast<std::size_t>(TitleButtonId::LayerNormal)].rect.x -
+            dip_to_px(4.0f, scale)));
     if (text_rc.right > text_rc.left) {
         ::DrawTextW(dc, cached_caption_.c_str(), static_cast<int>(cached_caption_.size()),
                     &text_rc,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    ::SelectObject(dc, font_ui_.get());
-    ::SetTextColor(dc, pal.text_primary);
-    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
-        const TitleButton& btn = title_buttons_[i];
-        const RECT brc = to_win_rect(btn.rect);
-        const bool is_pressed = (pressed_title_button_ == static_cast<int>(i)) || btn.active;
-        ::FillRect(dc, &brc, brush_chrome_.get());
-        draw_bevel(dc, brc, is_pressed, pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
-                   pen_dark_.get());
-        RECT lrc = brc;
-        if (is_pressed) {
-            ::OffsetRect(&lrc, 1, 1);
-        }
-        switch (btn.id) {
-            case TitleButtonId::Minimize:
-                draw_classic_caption_glyph(dc, lrc, ClassicCaptionGlyph::Minimize,
-                                           pal.text_primary, scale);
-                break;
-            case TitleButtonId::Maximize:
-                draw_classic_caption_glyph(
-                    dc, lrc, zoomed ? ClassicCaptionGlyph::Restore : ClassicCaptionGlyph::Maximize,
-                    pal.text_primary, scale);
-                break;
-            case TitleButtonId::Close:
-                draw_classic_caption_glyph(dc, lrc, ClassicCaptionGlyph::Close,
-                                           pal.text_primary, scale);
-                break;
-            default:
-                ::DrawTextW(dc, btn.label, -1, &lrc,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                break;
-        }
-    }
+    paint_win98_caption_buttons(dc, caption_buttons_, pressed_title_button_, zoomed, scale, pal,
+                                brush_chrome_.get(), pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
+                                pen_dark_.get());
     ::SelectObject(dc, old_font);
 }
 
@@ -573,12 +545,38 @@ void PopOutWindow::paint_to_dc(HDC target_dc) {
 }
 
 int PopOutWindow::hit_title_button(int x_px, int y_px) const noexcept {
-    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
-        if (contains_px(title_buttons_[i].rect, x_px, y_px)) {
+    for (std::size_t i = 0; i < caption_buttons_.size(); ++i) {
+        if (contains_px(caption_buttons_[i].rect, x_px, y_px)) {
             return static_cast<int>(i);
         }
     }
     return -1;
+}
+
+void PopOutWindow::update_hover_tooltip(int x_px, int y_px) {
+    if (hwnd_ == nullptr) {
+        return;
+    }
+    const float scale = get_window_dpi_scale(hwnd_);
+
+    const int btn_idx = hit_title_button(x_px, y_px);
+    if (btn_idx >= 0) {
+        const RECT anchor = to_win_rect(caption_buttons_[static_cast<std::size_t>(btn_idx)].rect);
+        const bool zoomed = (::IsZoomed(hwnd_) != FALSE);
+        const std::wstring_view tip_text = win98_caption_button_tooltip(
+            static_cast<std::size_t>(btn_idx), zoomed, L"Close Pop-Out");
+        info_tip_.update_hover(hwnd_, btn_idx, anchor, tip_text, scale);
+        return;
+    }
+
+    if (const auto pane_tip = note_pane_.hit_test_tooltip(coordinator_.store(), x_px, y_px);
+        pane_tip.has_value()) {
+        info_tip_.update_hover(hwnd_, pane_tip->zone_id, pane_tip->anchor_client_rc,
+                               pane_tip->text, scale);
+        return;
+    }
+
+    info_tip_.hide();
 }
 
 void PopOutWindow::trigger_title_button(TitleButtonId id) {
@@ -666,12 +664,14 @@ bool PopOutWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
                 request_close();
                 return true;
             case 'E':
+                info_tip_.hide();
                 note_pane_.toggle_edit_mode(coordinator_.store());
                 if (hwnd_ != nullptr) {
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                 }
                 return true;
             case VK_OEM_5:  // Ctrl+\ toggles Chapters Panel on .md notes only.
+                info_tip_.hide();
                 note_pane_.toggle_chapters_collapsed(coordinator_.store());
                 return true;
             default:
@@ -684,6 +684,7 @@ bool PopOutWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
         return true;
     }
     if (vk == 'L') {
+        info_tip_.hide();
         (void)layer_manager_.cycle_mode();
         recompute_layout(true);
         if (hwnd_ != nullptr) {
@@ -770,6 +771,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             if (lparam == 0) {
                 return 0;
             }
+            info_tip_.hide();
             const UINT new_dpi = HIWORD(wparam);
             const float new_scale = (new_dpi != 0u) ? (static_cast<float>(new_dpi) / 96.0f)
                                                     : get_window_dpi_scale(hwnd);
@@ -807,12 +809,23 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         }
 
         case WM_SIZE:
+            info_tip_.hide();
             if (wparam == SIZE_MINIMIZED) {
                 return 0;
             }
             recompute_layout(true);
             ::RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
             return 0;
+
+        case WM_MOVE:
+            info_tip_.hide();
+            break;
+
+        case WM_SHOWWINDOW:
+            if (wparam == FALSE) {
+                info_tip_.hide();
+            }
+            break;
 
         case WM_EXITSIZEMOVE: {
             RECT cr{};
@@ -830,6 +843,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         case WM_ACTIVATE:
             active_ = (LOWORD(wparam) != WA_INACTIVE);
             if (!active_) {
+                info_tip_.hide();
                 (void)coordinator_.flush_pending_temp_saves();
             }
             ::InvalidateRect(hwnd, nullptr, FALSE);
@@ -850,6 +864,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         case WM_LBUTTONDOWN: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            info_tip_.hide();
             pressed_title_button_ = hit_title_button(x, y);
             if (pressed_title_button_ >= 0) {
                 ::SetCapture(hwnd);
@@ -863,15 +878,40 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             break;
         }
 
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+            info_tip_.hide();
+            break;
+
         case WM_MOUSEMOVE: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            if (!tracking_mouse_leave_) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                if (::TrackMouseEvent(&tme) != FALSE) {
+                    tracking_mouse_leave_ = true;
+                }
+            }
             if (note_pane_.handle_mouse_move(coordinator_.store(), x, y)) {
+                info_tip_.hide();
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (::GetCapture() == nullptr) {
+                update_hover_tooltip(x, y);
+            } else {
+                info_tip_.hide();
+            }
             break;
         }
+
+        case WM_MOUSELEAVE:
+            tracking_mouse_leave_ = false;
+            info_tip_.hide();
+            return 0;
 
         case WM_LBUTTONUP: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
@@ -881,7 +921,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 pressed_title_button_ = -1;
                 ::ReleaseCapture();
                 if (hit_title_button(x, y) == idx) {
-                    trigger_title_button(title_buttons_[static_cast<std::size_t>(idx)].id);
+                    trigger_title_button(static_cast<TitleButtonId>(idx));
                 } else {
                     ::InvalidateRect(hwnd, nullptr, FALSE);
                 }
@@ -895,6 +935,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         }
 
         case WM_MOUSEWHEEL: {
+            info_tip_.hide();
             POINT pt{static_cast<int>(static_cast<short>(LOWORD(lparam))),
                      static_cast<int>(static_cast<short>(HIWORD(lparam)))};
             ::ScreenToClient(hwnd, &pt);
@@ -907,6 +948,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         }
 
         case WM_CAPTURECHANGED:
+            info_tip_.hide();
             pressed_title_button_ = -1;
             note_pane_.handle_capture_changed();
             ::InvalidateRect(hwnd, nullptr, FALSE);
@@ -929,6 +971,8 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 coordinator_.store().unsubscribe(store_sub_id_);
                 store_sub_id_ = core::kInvalidSubscriptionId;
             }
+            info_tip_.destroy();
+            tracking_mouse_leave_ = false;
             note_pane_.destroy();
             layer_manager_.set_visible(false);
             hwnd_ = nullptr;

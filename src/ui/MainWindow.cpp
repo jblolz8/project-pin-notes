@@ -149,6 +149,7 @@ bool MainWindow::create(HINSTANCE instance,
     }
 
     const core::MainWindowState& saved = coordinator_.loaded_main_window_state();
+    left_panel_collapsed_ = saved.left_panel_collapsed;
     const int init_w = std::max(kMinWindowWidthDip, saved.bounds.width);
     const int init_h = std::max(kMinWindowHeightDip, saved.bounds.height);
     const int init_x = saved.bounds.x;
@@ -172,16 +173,31 @@ bool MainWindow::create(HINSTANCE instance,
     reload_titlebar_icon(initial_scale);
     ensure_dc_render_target();
 
-    // Native child EDIT Search Bar.
-    search_edit_ = ::CreateWindowExW(
-        0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL,
-        0, 0, 100, 20, hwnd_,
-        reinterpret_cast<HMENU>(static_cast<std::uintptr_t>(kSearchEditControlId)),
-        instance_, nullptr);
-    if (search_edit_ != nullptr && font_ui_) {
-        ::SendMessageW(search_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_.get()), FALSE);
+    // Subclassed Search Bar control.
+    if (!search_bar_.create(hwnd_, instance_, &coordinator_.theme(), initial_scale,
+                            kSearchEditControlId)) {
+        destroy();
+        return false;
     }
+    if (font_ui_) {
+        search_bar_.set_font(font_ui_.get());
+    }
+    SearchBarCallbacks search_cbs{};
+    search_cbs.on_query_changed = [this](std::string query_utf8) {
+        info_tip_.hide();
+        search_query_utf8_ = std::move(query_utf8);
+        left_scroll_y_px_ = 0;
+        refresh_filtered_lists();
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    };
+    search_cbs.on_navigate = [this](int delta) { navigate_filtered_notes(delta); };
+    search_cbs.on_activate_selected = [this]() { focus_active_note(); };
+    search_cbs.on_escape_to_note = [this]() { focus_active_note(); };
+    search_bar_.set_callbacks(std::move(search_cbs));
+
+    (void)info_tip_.create(instance_, &coordinator_.font_loader(), &coordinator_.theme());
 
     // Embedded shared NotePaneView.
     if (!note_pane_.create(hwnd_, coordinator_.dwrite_factory(), &coordinator_.font_loader(),
@@ -213,6 +229,7 @@ bool MainWindow::create(HINSTANCE instance,
             ::InvalidateRect(hwnd_, nullptr, FALSE);
         }
     };
+    pane_cbs.on_toggle_left_panel = [this]() { toggle_left_panel(); };
     note_pane_.set_callbacks(std::move(pane_cbs));
     note_pane_.set_chapters_collapsed(saved.chapters_collapsed);
 
@@ -265,11 +282,10 @@ void MainWindow::destroy() noexcept {
         store_sub_id_ = core::kInvalidSubscriptionId;
     }
     commit_inline_rename(false);
+    info_tip_.destroy();
+    tracking_mouse_leave_ = false;
     note_pane_.destroy();
-    if (search_edit_ != nullptr && ::IsWindow(search_edit_) != FALSE) {
-        ::DestroyWindow(search_edit_);
-    }
-    search_edit_ = nullptr;
+    search_bar_.destroy();
     if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
         allow_quit_ = true;
         ::DestroyWindow(hwnd_);
@@ -294,10 +310,20 @@ void MainWindow::rebuild_gdi_resources(float dpi_scale) noexcept {
     pen_frame_dark_.reset(::CreatePen(PS_SOLID, 1, pal.frame_outer_shadow));
 
     const float ui_dip = coordinator_.theme().typography.ui_chrome_dip;
-    font_ui_ = coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_MEDIUM, false);
-    font_ui_bold_ = coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_BOLD, false);
-    if (search_edit_ != nullptr && font_ui_) {
-        ::SendMessageW(search_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_.get()), TRUE);
+    auto new_font_ui =
+        coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_MEDIUM, false);
+    if (new_font_ui) {
+        search_bar_.set_font(new_font_ui.get());
+        if (rename_edit_ != nullptr && ::IsWindow(rename_edit_) != FALSE) {
+            ::SendMessageW(rename_edit_, WM_SETFONT,
+                           reinterpret_cast<WPARAM>(new_font_ui.get()), TRUE);
+        }
+        font_ui_ = std::move(new_font_ui);
+    }
+    auto new_font_ui_bold =
+        coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_BOLD, false);
+    if (new_font_ui_bold) {
+        font_ui_bold_ = std::move(new_font_ui_bold);
     }
 }
 
@@ -399,24 +425,19 @@ void MainWindow::recompute_layout(bool defer_children) {
                                                   ? core::ChaptersVisibility::Collapsed
                                                   : core::ChaptersVisibility::Expanded;
     const core::MainWindowLayout layout =
-        compute_win98_main_layout(client_dip, fmt, chap_vis, zoomed);
+        compute_win98_main_layout(client_dip, fmt, chap_vis, zoomed, left_panel_collapsed_);
 
-    // Title bar buttons (eXperience11 Classic: 16x14 caption buttons, 0px Min/Max gap, 2px before Close).
-    const auto specs = compute_win98_caption_buttons(
+    // Title bar buttons (eXperience11 Classic: uniform 16x14 icon buttons).
+    caption_buttons_ = compute_win98_caption_buttons(
         layout.title_bar, core::SizePx{width, height}, scale, zoomed, kResizeBorderDip,
         layer_manager_.requested_layer());
-    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
-        title_buttons_[i] = TitleButton{
-            static_cast<TitleButtonId>(i),
-            specs[i].rect,
-            specs[i].label,
-            specs[i].active,
-        };
-        interactive_caption_rects_[i] = title_buttons_[i].rect;
+    for (std::size_t i = 0; i < caption_buttons_.size(); ++i) {
+        interactive_caption_rects_[i] = caption_buttons_[i].rect;
     }
 
     // Left Panel layout.
     show_left_panel_ = layout.show_left_panel;
+    note_pane_.set_left_panel_visible(layout.show_left_panel);
     if (layout.show_left_panel) {
         left_panel_px_ = to_win_rect(layout.left_panel, scale);
         RECT inner = left_panel_px_;
@@ -437,23 +458,20 @@ void MainWindow::recompute_layout(bool defer_children) {
         search_well_px_ = RECT{inner.left + sp_pad, left_header_px_.bottom + sp_pad,
                                inner.right - sp_pad,
                                std::min<LONG>(inner.bottom, left_header_px_.bottom + sp_pad + search_h)};
-        search_edit_px_ = search_well_px_;
-        ::InflateRect(&search_edit_px_, -3, -3);
-        if (search_edit_px_.right < search_edit_px_.left) {
-            search_edit_px_.right = search_edit_px_.left;
-        }
-        if (search_edit_px_.bottom < search_edit_px_.top) {
-            search_edit_px_.bottom = search_edit_px_.top;
-        }
 
         left_list_px_ = RECT{inner.left, std::min<LONG>(inner.bottom, search_well_px_.bottom + sp_pad),
                              inner.right, inner.bottom};
     } else {
+        if (rename_edit_ != nullptr) {
+            commit_inline_rename(true);
+        }
+        if (search_bar_.edit_hwnd() != nullptr && ::GetFocus() == search_bar_.edit_hwnd()) {
+            focus_active_note();
+        }
         left_panel_px_ = RECT{};
         left_header_px_ = RECT{};
         btn_file_px_ = RECT{};
         search_well_px_ = RECT{};
-        search_edit_px_ = RECT{};
         left_list_px_ = RECT{};
     }
 
@@ -461,21 +479,9 @@ void MainWindow::recompute_layout(bool defer_children) {
 
     // Batch-reposition child HWNDs (Search EDIT + NoteEditorHost) via DeferWindowPos.
     HDWP hdwp = defer_children ? ::BeginDeferWindowPos(2) : nullptr;
-    if (search_edit_ != nullptr) {
-        const bool show_search = layout.show_left_panel && !is_empty_rect(search_edit_px_);
-        const int sw = std::max<int>(0, static_cast<int>(search_edit_px_.right - search_edit_px_.left));
-        const int sh = std::max<int>(0, static_cast<int>(search_edit_px_.bottom - search_edit_px_.top));
-        if (hdwp != nullptr) {
-            const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE |
-                               (show_search ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
-            hdwp = ::DeferWindowPos(hdwp, search_edit_, nullptr, search_edit_px_.left,
-                                    search_edit_px_.top, sw, sh, flags);
-        } else {
-            ::SetWindowPos(search_edit_, nullptr, search_edit_px_.left, search_edit_px_.top, sw, sh,
-                           SWP_NOZORDER | SWP_NOACTIVATE |
-                               (show_search ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
-        }
-    }
+    hdwp = search_bar_.update_layout(search_well_px_,
+                                     layout.show_left_panel && !is_empty_rect(search_well_px_),
+                                     scale, hdwp);
 
     hdwp = note_pane_.update_layout(coordinator_.store(), layout.middle_panel,
                                     layout.chapters_panel, layout.show_chapters_panel, scale, hdwp);
@@ -569,6 +575,9 @@ void MainWindow::refresh_filtered_lists() {
 }
 
 void MainWindow::handle_store_event(const core::NoteEvent& ev) {
+    if (ev.kind != core::NoteEventKind::NoteContentChanged || !search_query_utf8_.empty()) {
+        info_tip_.hide();
+    }
     note_pane_.on_note_store_event(coordinator_.store(), ev);
     if (ev.kind != core::NoteEventKind::NoteContentChanged || !search_query_utf8_.empty()) {
         refresh_filtered_lists();
@@ -577,6 +586,7 @@ void MainWindow::handle_store_event(const core::NoteEvent& ev) {
     const core::NoteId active = coordinator_.active_note_id();
     const bool rebound = (note_pane_.note_id() != active);
     if (rebound) {
+        info_tip_.hide();
         note_pane_.bind_note(coordinator_.store(), active);
     }
 
@@ -595,6 +605,7 @@ void MainWindow::select_note(core::NoteId id) {
         return;
     }
     commit_inline_rename(false);
+    info_tip_.hide();
     coordinator_.set_active_note_id(id);
     note_pane_.bind_note(coordinator_.store(), id);
     if (hwnd_ != nullptr) {
@@ -738,7 +749,67 @@ core::MainWindowState MainWindow::capture_window_state() const noexcept {
     st.layer = layer_manager_.requested_layer();
     st.bounds = (hwnd_ != nullptr) ? capture_normal_window_bounds(hwnd_) : core::WindowBounds{};
     st.chapters_collapsed = note_pane_.chapters_collapsed();
+    st.left_panel_collapsed = left_panel_collapsed_;
     return st;
+}
+
+void MainWindow::set_left_panel_collapsed(bool collapsed) {
+    if (left_panel_collapsed_ == collapsed) {
+        return;
+    }
+    commit_inline_rename(true);
+    info_tip_.hide();
+    left_panel_collapsed_ = collapsed;
+    if (left_panel_collapsed_ && search_bar_.edit_hwnd() != nullptr &&
+        ::GetFocus() == search_bar_.edit_hwnd()) {
+        focus_active_note();
+    }
+    if (hwnd_ != nullptr) {
+        recompute_layout(true);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    coordinator_.cache_main_window_state(capture_window_state());
+    (void)coordinator_.save_session_manifest();
+}
+
+void MainWindow::toggle_left_panel() {
+    set_left_panel_collapsed(!left_panel_collapsed_);
+}
+
+void MainWindow::navigate_filtered_notes(int delta) {
+    if (delta == 0) {
+        return;
+    }
+    std::vector<core::NoteId> visual_order;
+    visual_order.reserve(filtered_temp_ids_.size() + filtered_opened_ids_.size());
+    visual_order.insert(visual_order.end(), filtered_temp_ids_.begin(), filtered_temp_ids_.end());
+    visual_order.insert(visual_order.end(), filtered_opened_ids_.begin(),
+                        filtered_opened_ids_.end());
+    if (visual_order.empty()) {
+        return;
+    }
+    const core::NoteId cur = coordinator_.active_note_id();
+    const auto it = std::find(visual_order.begin(), visual_order.end(), cur);
+    std::size_t target_idx = 0;
+    if (it == visual_order.end()) {
+        target_idx = (delta > 0) ? 0u : (visual_order.size() - 1u);
+    } else {
+        const std::ptrdiff_t cur_idx = std::distance(visual_order.begin(), it);
+        const std::ptrdiff_t max_idx = static_cast<std::ptrdiff_t>(visual_order.size() - 1u);
+        const std::ptrdiff_t next_idx = std::clamp<std::ptrdiff_t>(cur_idx + delta, 0, max_idx);
+        target_idx = static_cast<std::size_t>(next_idx);
+    }
+    if (visual_order[target_idx] != cur) {
+        select_note(visual_order[target_idx]);
+    }
+}
+
+void MainWindow::focus_active_note() noexcept {
+    if (note_pane_.is_edit_mode() && note_pane_.editor_host().is_created()) {
+        note_pane_.editor_host().focus();
+    } else if (hwnd_ != nullptr) {
+        ::SetFocus(hwnd_);
+    }
 }
 
 void MainWindow::paint_title_bar(HDC dc,
@@ -781,46 +852,17 @@ void MainWindow::paint_title_bar(HDC dc,
                                  : dip_to_px(4.0f, scale));
     text_rc.right = std::max<LONG>(
         text_rc.left,
-        static_cast<LONG>(title_buttons_[static_cast<std::size_t>(TitleButtonId::LayerNormal)].rect.x -
-                          dip_to_px(4.0f, scale)));
+        static_cast<LONG>(
+            caption_buttons_[static_cast<std::size_t>(TitleButtonId::LayerNormal)].rect.x -
+            dip_to_px(4.0f, scale)));
     if (text_rc.right > text_rc.left) {
         ::DrawTextW(dc, caption.c_str(), static_cast<int>(caption.size()), &text_rc,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    ::SelectObject(dc, font_ui_.get());
-    ::SetTextColor(dc, pal.text_primary);
-    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
-        const TitleButton& btn = title_buttons_[i];
-        const RECT brc = to_win_rect(btn.rect);
-        const bool is_pressed = (pressed_title_button_ == static_cast<int>(i)) || btn.active;
-        ::FillRect(dc, &brc, brush_chrome_.get());
-        draw_bevel(dc, brc, is_pressed, pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
-                   pen_dark_.get());
-        RECT lrc = brc;
-        if (is_pressed) {
-            ::OffsetRect(&lrc, 1, 1);
-        }
-        switch (btn.id) {
-            case TitleButtonId::Minimize:
-                draw_classic_caption_glyph(dc, lrc, ClassicCaptionGlyph::Minimize,
-                                           pal.text_primary, scale);
-                break;
-            case TitleButtonId::Maximize:
-                draw_classic_caption_glyph(
-                    dc, lrc, zoomed ? ClassicCaptionGlyph::Restore : ClassicCaptionGlyph::Maximize,
-                    pal.text_primary, scale);
-                break;
-            case TitleButtonId::Close:
-                draw_classic_caption_glyph(dc, lrc, ClassicCaptionGlyph::Close,
-                                           pal.text_primary, scale);
-                break;
-            default:
-                ::DrawTextW(dc, btn.label, -1, &lrc,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                break;
-        }
-    }
+    paint_win98_caption_buttons(dc, caption_buttons_, pressed_title_button_, zoomed, scale, pal,
+                                brush_chrome_.get(), pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
+                                pen_dark_.get());
     ::SelectObject(dc, old_font);
 }
 
@@ -850,12 +892,9 @@ void MainWindow::paint_left_panel(HDC dc,
         ::DrawTextW(dc, L"File", 4, &lrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    // Search bar sunken well around child EDIT.
-    if (!is_empty_rect(search_well_px_)) {
-        ::FillRect(dc, &search_well_px_, brush_list_bg_.get());
-        draw_bevel(dc, search_well_px_, true, pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
-                   pen_dark_.get());
-    }
+    // Search bar sunken well with Search icon, placeholder, and inline 'x' clear button.
+    search_bar_.paint_well(dc, brush_list_bg_.get(), brush_chrome_.get(), pen_hi_.get(),
+                           pen_face_.get(), pen_sh_.get(), pen_dark_.get(), font_ui_.get());
 
     // Scrollable Temporary Notes + Opened Notes lists (precomputed geometry, visible-row culling).
     if (!is_empty_rect(left_list_px_)) {
@@ -997,7 +1036,7 @@ void MainWindow::paint_to_dc(HDC target_dc) {
                                                   ? core::ChaptersVisibility::Collapsed
                                                   : core::ChaptersVisibility::Expanded;
     const core::MainWindowLayout layout =
-        compute_win98_main_layout(client_dip, fmt, chap_vis, zoomed);
+        compute_win98_main_layout(client_dip, fmt, chap_vis, zoomed, left_panel_collapsed_);
 
     // 1. Base Win98 #D4D0C8 chrome fill.
     ::FillRect(dc, &cr, brush_chrome_.get());
@@ -1029,8 +1068,8 @@ void MainWindow::paint_to_dc(HDC target_dc) {
 }
 
 int MainWindow::hit_title_button(int x_px, int y_px) const noexcept {
-    for (std::size_t i = 0; i < title_buttons_.size(); ++i) {
-        if (contains_px(title_buttons_[i].rect, x_px, y_px)) {
+    for (std::size_t i = 0; i < caption_buttons_.size(); ++i) {
+        if (contains_px(caption_buttons_[i].rect, x_px, y_px)) {
             return static_cast<int>(i);
         }
     }
@@ -1074,6 +1113,50 @@ const MainWindow::ListRowHit* MainWindow::hit_list_row(int x_px, int y_px) const
         }
     }
     return nullptr;
+}
+
+void MainWindow::update_hover_tooltip(int x_px, int y_px) {
+    if (hwnd_ == nullptr) {
+        return;
+    }
+    const float scale = get_window_dpi_scale(hwnd_);
+
+    const int btn_idx = hit_title_button(x_px, y_px);
+    if (btn_idx >= 0) {
+        const RECT anchor = to_win_rect(caption_buttons_[static_cast<std::size_t>(btn_idx)].rect);
+        const bool zoomed = (::IsZoomed(hwnd_) != FALSE);
+        const std::wstring_view tip_text = win98_caption_button_tooltip(
+            static_cast<std::size_t>(btn_idx), zoomed, L"Close to Tray");
+        info_tip_.update_hover(hwnd_, btn_idx, anchor, tip_text, scale);
+        return;
+    }
+
+    if (search_bar_.hit_clear_button(x_px, y_px)) {
+        info_tip_.update_hover(hwnd_, 10, search_bar_.clear_button_rect_px(),
+                               L"Clear Search (Esc)", scale);
+        return;
+    }
+
+    if (const auto pane_tip = note_pane_.hit_test_tooltip(coordinator_.store(), x_px, y_px);
+        pane_tip.has_value()) {
+        info_tip_.update_hover(hwnd_, pane_tip->zone_id, pane_tip->anchor_client_rc,
+                               pane_tip->text, scale);
+        return;
+    }
+
+    if (const ListRowHit* row = hit_list_row(x_px, y_px); row != nullptr && !row->is_temp) {
+        if (const core::NoteRecord* rec = coordinator_.store().find(row->note_id);
+            rec != nullptr && !rec->display_path.empty()) {
+            if (auto wide_path = platform::utf8_to_wide(rec->display_path);
+                wide_path.has_value() && !wide_path->empty()) {
+                const int zone = 1000 + static_cast<int>(rec->id & 0x7FFF);
+                info_tip_.update_hover(hwnd_, zone, row->rect_px, *wide_path, scale);
+                return;
+            }
+        }
+    }
+
+    info_tip_.hide();
 }
 
 bool MainWindow::confirm_yes_no(std::wstring_view title, std::wstring_view msg) const {
@@ -1483,18 +1566,27 @@ bool MainWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
                 (void)action_close_opened_note(coordinator_.active_note_id());
                 return true;
             case 'E':
+                info_tip_.hide();
                 note_pane_.toggle_edit_mode(coordinator_.store());
                 if (hwnd_ != nullptr) {
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                 }
                 return true;
+            case 'B':
+                toggle_left_panel();
+                return true;
             case 'F':
-                if (search_edit_ != nullptr) {
-                    ::SetFocus(search_edit_);
-                    ::SendMessageW(search_edit_, EM_SETSEL, 0, -1);
+                info_tip_.hide();
+                if (left_panel_collapsed_) {
+                    set_left_panel_collapsed(false);
+                }
+                if (show_left_panel_ && search_bar_.edit_hwnd() != nullptr &&
+                    (::GetWindowLongPtrW(search_bar_.edit_hwnd(), GWL_STYLE) & WS_VISIBLE) != 0) {
+                    search_bar_.focus_and_select_all();
                 }
                 return true;
             case VK_OEM_5:  // Ctrl+\ toggles Chapters Panel on .md notes only.
+                info_tip_.hide();
                 note_pane_.toggle_chapters_collapsed(coordinator_.store());
                 return true;
             default:
@@ -1507,6 +1599,7 @@ bool MainWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
         return true;
     }
     if (vk == 'L') {
+        info_tip_.hide();
         (void)layer_manager_.cycle_mode();
         recompute_layout(true);
         if (hwnd_ != nullptr) {
@@ -1645,26 +1738,11 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
 
         case WM_COMMAND: {
-            const UINT ctrl_id = LOWORD(wparam);
-            const UINT notify = HIWORD(wparam);
-            if (ctrl_id == kSearchEditControlId && notify == EN_CHANGE && search_edit_ != nullptr) {
-                const int len = ::GetWindowTextLengthW(search_edit_);
-                std::wstring query_w;
-                if (len > 0) {
-                    query_w.resize(static_cast<std::size_t>(len) + 1u);
-                    const int got = ::GetWindowTextW(search_edit_, query_w.data(), len + 1);
-                    query_w.resize(static_cast<std::size_t>(std::max(0, got)));
-                }
-                if (auto u8 = platform::wide_to_utf8(query_w); u8.has_value()) {
-                    search_query_utf8_ = std::move(*u8);
-                } else {
-                    search_query_utf8_.clear();
-                }
-                left_scroll_y_px_ = 0;
-                refresh_filtered_lists();
-                ::InvalidateRect(hwnd, nullptr, FALSE);
+            if (search_bar_.handle_command(wparam, lparam)) {
                 return 0;
             }
+            const UINT ctrl_id = LOWORD(wparam);
+            const UINT notify = HIWORD(wparam);
             if (ctrl_id == kRenameEditControlId && notify == EN_KILLFOCUS) {
                 commit_inline_rename(true);
                 return 0;
@@ -1700,11 +1778,13 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             if (lparam == 0) {
                 return 0;
             }
+            info_tip_.hide();
             const UINT new_dpi = HIWORD(wparam);
             const float new_scale = (new_dpi != 0u) ? (static_cast<float>(new_dpi) / 96.0f)
                                                     : get_window_dpi_scale(hwnd);
             rebuild_gdi_resources(new_scale);
             reload_titlebar_icon(new_scale);
+            search_bar_.set_dpi_scale(new_scale);
             note_pane_.set_dpi_scale(new_scale);
             handle_dpi_changed(hwnd, lparam);
             recompute_layout(true);
@@ -1737,12 +1817,23 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         }
 
         case WM_SIZE:
+            info_tip_.hide();
             if (wparam == SIZE_MINIMIZED) {
                 return 0;
             }
             recompute_layout(true);
             ::RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
             return 0;
+
+        case WM_MOVE:
+            info_tip_.hide();
+            break;
+
+        case WM_SHOWWINDOW:
+            if (wparam == FALSE) {
+                info_tip_.hide();
+            }
+            break;
 
         case WM_EXITSIZEMOVE: {
             RECT cr{};
@@ -1760,6 +1851,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case WM_ACTIVATE:
             active_ = (LOWORD(wparam) != WA_INACTIVE);
             if (!active_) {
+                info_tip_.hide();
                 (void)coordinator_.flush_pending_temp_saves();
             }
             ::InvalidateRect(hwnd, nullptr, FALSE);
@@ -1780,6 +1872,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case WM_LBUTTONDOWN: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            info_tip_.hide();
             commit_inline_rename(true);
 
             pressed_title_button_ = hit_title_button(x, y);
@@ -1792,6 +1885,9 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 pressed_file_btn_ = true;
                 ::SetCapture(hwnd);
                 ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (search_bar_.handle_lbutton_down(x, y)) {
                 return 0;
             }
             if (pt_in_rect(left_list_px_, x, y) && pt_in_rect(btn_new_temp_px_, x, y)) {
@@ -1811,15 +1907,40 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             break;
         }
 
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+            info_tip_.hide();
+            break;
+
         case WM_MOUSEMOVE: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            if (!tracking_mouse_leave_) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                if (::TrackMouseEvent(&tme) != FALSE) {
+                    tracking_mouse_leave_ = true;
+                }
+            }
             if (note_pane_.handle_mouse_move(coordinator_.store(), x, y)) {
+                info_tip_.hide();
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (::GetCapture() == nullptr) {
+                update_hover_tooltip(x, y);
+            } else {
+                info_tip_.hide();
+            }
             break;
         }
+
+        case WM_MOUSELEAVE:
+            tracking_mouse_leave_ = false;
+            info_tip_.hide();
+            return 0;
 
         case WM_LBUTTONUP: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
@@ -1829,7 +1950,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 pressed_title_button_ = -1;
                 ::ReleaseCapture();
                 if (hit_title_button(x, y) == idx) {
-                    trigger_title_button(title_buttons_[static_cast<std::size_t>(idx)].id);
+                    trigger_title_button(static_cast<TitleButtonId>(idx));
                 } else {
                     ::InvalidateRect(hwnd, nullptr, FALSE);
                 }
@@ -1842,6 +1963,9 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 if (pt_in_rect(btn_file_px_, x, y)) {
                     show_file_menu();
                 }
+                return 0;
+            }
+            if (search_bar_.handle_lbutton_up(x, y)) {
                 return 0;
             }
             if (pressed_new_btn_) {
@@ -1863,6 +1987,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case WM_RBUTTONUP: {
             const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
             const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            info_tip_.hide();
             if (const ListRowHit* row = hit_list_row(x, y); row != nullptr) {
                 const core::NoteId nid = row->note_id;
                 const bool is_temp = row->is_temp;
@@ -1876,6 +2001,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         }
 
         case WM_MOUSEWHEEL: {
+            info_tip_.hide();
             POINT pt{static_cast<int>(static_cast<short>(LOWORD(lparam))),
                      static_cast<int>(static_cast<short>(HIWORD(lparam)))};
             ::ScreenToClient(hwnd, &pt);
@@ -1899,9 +2025,11 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         }
 
         case WM_CAPTURECHANGED:
+            info_tip_.hide();
             pressed_title_button_ = -1;
             pressed_file_btn_ = false;
             pressed_new_btn_ = false;
+            search_bar_.handle_capture_changed();
             note_pane_.handle_capture_changed();
             ::InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -1931,8 +2059,10 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 store_sub_id_ = core::kInvalidSubscriptionId;
             }
             commit_inline_rename(false);
+            info_tip_.destroy();
+            tracking_mouse_leave_ = false;
             note_pane_.destroy();
-            search_edit_ = nullptr;
+            search_bar_.destroy();
             layer_manager_.set_visible(false);
             hwnd_ = nullptr;
             if (allow_quit_) {

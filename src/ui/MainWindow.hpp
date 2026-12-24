@@ -6,7 +6,9 @@
 #include "platform/FileWatcher.hpp"
 #include "platform/Win32Handles.hpp"
 #include "platform/WindowLayerManager.hpp"
+#include "ui/ClassicInfoTip.hpp"
 #include "ui/NotePaneView.hpp"
+#include "ui/SearchBar.hpp"
 #include "ui/Theme.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -91,6 +93,11 @@ public:
     // Inline Temporary Note rename control.
     void begin_inline_rename(core::NoteId note_id);
 
+    // Collapses or restores the Left Panel (Ctrl+B), committing inline rename and persisting state.
+    void set_left_panel_collapsed(bool collapsed);
+    void toggle_left_panel();
+    bool is_left_panel_collapsed() const noexcept { return left_panel_collapsed_; }
+
     // Offscreen/direct paint helper for WM_PAINT and deterministic headless DIB tests.
     void paint_to_dc(HDC target_dc);
 
@@ -102,7 +109,11 @@ public:
     core::MainWindowState capture_window_state() const noexcept;
 
     HWND hwnd() const noexcept { return hwnd_; }
-    HWND search_edit_hwnd() const noexcept { return search_edit_; }
+    HWND search_edit_hwnd() const noexcept { return search_bar_.edit_hwnd(); }
+    SearchBar& search_bar() noexcept { return search_bar_; }
+    const SearchBar& search_bar() const noexcept { return search_bar_; }
+    ClassicInfoTip& info_tip() noexcept { return info_tip_; }
+    const ClassicInfoTip& info_tip() const noexcept { return info_tip_; }
     HWND rename_edit_hwnd() const noexcept { return rename_edit_; }
     core::NoteId renaming_note_id() const noexcept { return renaming_note_id_; }
     core::LayerMode layer_mode() const noexcept { return layer_manager_.requested_layer(); }
@@ -113,11 +124,8 @@ public:
     }
     const RECT& left_list_rect_px() const noexcept { return left_list_px_; }
     const RECT& new_temp_button_rect_px() const noexcept { return btn_new_temp_px_; }
-    const wchar_t* title_button_label(std::size_t index) const noexcept {
-        return (index < title_buttons_.size()) ? title_buttons_[index].label : L"";
-    }
     core::RectPx title_button_rect_px(std::size_t index) const noexcept {
-        return (index < title_buttons_.size()) ? title_buttons_[index].rect : core::RectPx{};
+        return (index < caption_buttons_.size()) ? caption_buttons_[index].rect : core::RectPx{};
     }
 
 private:
@@ -135,13 +143,6 @@ private:
         Maximize = 4,
         Close = 5,
         Count = 6,
-    };
-
-    struct TitleButton {
-        TitleButtonId id = TitleButtonId::LayerNormal;
-        core::RectPx rect{};
-        const wchar_t* label = L"";
-        bool active = false;
     };
 
     struct ListRowHit {
@@ -180,6 +181,9 @@ private:
     int hit_title_button(int x_px, int y_px) const noexcept;
     void trigger_title_button(TitleButtonId id);
     const ListRowHit* hit_list_row(int x_px, int y_px) const noexcept;
+    void update_hover_tooltip(int x_px, int y_px);
+    void navigate_filtered_notes(int delta);
+    void focus_active_note() noexcept;
 
     void show_file_menu();
     void show_note_context_menu(core::NoteId note_id, bool is_temp, int screen_x, int screen_y);
@@ -201,7 +205,8 @@ private:
     AppCoordinator& coordinator_;
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
-    HWND search_edit_ = nullptr;
+    SearchBar search_bar_{};
+    ClassicInfoTip info_tip_{};
     HWND rename_edit_ = nullptr;
     WNDPROC rename_orig_proc_ = nullptr;
     core::NoteId renaming_note_id_ = core::kInvalidNoteId;
@@ -216,6 +221,8 @@ private:
     bool allow_quit_ = false;
     bool quit_state_cached_ = false;
     bool temp_auto_save_timer_armed_ = false;
+    bool left_panel_collapsed_ = false;
+    bool tracking_mouse_leave_ = false;
     int pressed_title_button_ = -1;
     bool pressed_file_btn_ = false;
     bool pressed_new_btn_ = false;
@@ -233,7 +240,8 @@ private:
     int left_content_height_px_ = 0;
     bool show_left_panel_ = false;
 
-    std::array<TitleButton, static_cast<std::size_t>(TitleButtonId::Count)> title_buttons_{};
+    std::array<ClassicCaptionButtonSpec, static_cast<std::size_t>(TitleButtonId::Count)>
+        caption_buttons_{};
     std::array<core::RectPx, static_cast<std::size_t>(TitleButtonId::Count)>
         interactive_caption_rects_{};
 
@@ -241,7 +249,6 @@ private:
     RECT left_header_px_{};
     RECT btn_file_px_{};
     RECT search_well_px_{};
-    RECT search_edit_px_{};
     RECT left_list_px_{};
     RECT temp_hdr_px_{};
     RECT open_hdr_px_{};
