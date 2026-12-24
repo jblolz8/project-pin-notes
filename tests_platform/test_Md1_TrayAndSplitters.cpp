@@ -178,7 +178,7 @@ TEST(Md1_TrayMenu, WindowModeSubmenuStructureRadioCheckAndActionMapping) {
         for (const auto& [mode, expected_cmd] : kModes) {
             UniqueHMenu menu = TrayController::build_context_menu(startup_checked, mode);
             REQUIRE(static_cast<bool>(menu));
-            CHECK_EQ(::GetMenuItemCount(menu.get()), 5);
+            CHECK_EQ(::GetMenuItemCount(menu.get()), 6);
 
             const MenuItemInfoSnapshot item0 = inspect_menu_item(menu.get(), 0);
             REQUIRE(item0.ok);
@@ -210,16 +210,22 @@ TEST(Md1_TrayMenu, WindowModeSubmenuStructureRadioCheckAndActionMapping) {
 
             const MenuItemInfoSnapshot item2 = inspect_menu_item(menu.get(), 2);
             REQUIRE(item2.ok);
-            CHECK_EQ(item2.id, TrayController::kMenuCmdToggleRunOnStartup);
-            CHECK_EQ((item2.fstate & MFS_CHECKED) != 0, startup_checked);
+            CHECK(item2.text == L"View");
+            REQUIRE(item2.submenu != nullptr);
+            CHECK_EQ(::GetMenuItemCount(item2.submenu), 1);
 
             const MenuItemInfoSnapshot item3 = inspect_menu_item(menu.get(), 3);
             REQUIRE(item3.ok);
-            CHECK((item3.ftype & MFT_SEPARATOR) != 0);
+            CHECK_EQ(item3.id, TrayController::kMenuCmdToggleRunOnStartup);
+            CHECK_EQ((item3.fstate & MFS_CHECKED) != 0, startup_checked);
 
             const MenuItemInfoSnapshot item4 = inspect_menu_item(menu.get(), 4);
             REQUIRE(item4.ok);
-            CHECK_EQ(item4.id, TrayController::kMenuCmdQuit);
+            CHECK((item4.ftype & MFT_SEPARATOR) != 0);
+
+            const MenuItemInfoSnapshot item5 = inspect_menu_item(menu.get(), 5);
+            REQUIRE(item5.ok);
+            CHECK_EQ(item5.id, TrayController::kMenuCmdQuit);
         }
     }
 

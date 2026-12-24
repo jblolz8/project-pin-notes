@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -98,6 +100,54 @@ inline constexpr int kDefaultChaptersPanelWidthDip = 220;
 inline constexpr int kMinChaptersPanelWidthDip = 140;
 inline constexpr int kMaxChaptersPanelWidthDip = 380;
 
+inline constexpr int kDefaultViewerFontSizeDip = 12;
+inline constexpr std::array<int, 6> kViewerFontSizePresetsDip = {12, 13, 14, 16, 18, 20};
+
+// Clamps raw_dip to [12, 20] and snaps to the nearest preset in kViewerFontSizePresetsDip.
+// Exact midpoints (15, 17, 19) tie-break consistently downward (14, 16, 18).
+constexpr int normalize_viewer_font_size_dip(int raw_dip) noexcept {
+    if (raw_dip <= kViewerFontSizePresetsDip.front()) {
+        return kViewerFontSizePresetsDip.front();
+    }
+    if (raw_dip >= kViewerFontSizePresetsDip.back()) {
+        return kViewerFontSizePresetsDip.back();
+    }
+    int best = kViewerFontSizePresetsDip.front();
+    int best_dist = raw_dip - best;
+    for (std::size_t i = 1; i < kViewerFontSizePresetsDip.size(); ++i) {
+        const int preset = kViewerFontSizePresetsDip[i];
+        const int dist = (raw_dip >= preset) ? (raw_dip - preset) : (preset - raw_dip);
+        if (dist < best_dist) {
+            best = preset;
+            best_dist = dist;
+        }
+    }
+    return best;
+}
+
+// Steps current_dip by delta preset slots within kViewerFontSizePresetsDip, clamping at [12, 20].
+constexpr int step_viewer_font_size_dip(int current_dip, int delta) noexcept {
+    const int normalized = normalize_viewer_font_size_dip(current_dip);
+    std::size_t idx = 0;
+    for (std::size_t i = 0; i < kViewerFontSizePresetsDip.size(); ++i) {
+        if (kViewerFontSizePresetsDip[i] == normalized) {
+            idx = i;
+            break;
+        }
+    }
+    if (delta > 0) {
+        const std::size_t max_steps = (kViewerFontSizePresetsDip.size() - 1u) - idx;
+        const std::size_t steps =
+            (static_cast<std::size_t>(delta) > max_steps) ? max_steps
+                                                          : static_cast<std::size_t>(delta);
+        idx += steps;
+    } else if (delta < 0) {
+        const std::size_t mag = static_cast<std::size_t>(0u - static_cast<unsigned int>(delta));
+        idx = (mag >= idx) ? 0u : (idx - mag);
+    }
+    return kViewerFontSizePresetsDip[idx];
+}
+
 constexpr int clamp_left_panel_width_dip(int w) noexcept {
     if (w < kMinLeftPanelWidthDip) {
         return kMinLeftPanelWidthDip;
@@ -157,6 +207,7 @@ struct SessionSnapshot {
     std::vector<OpenedNoteEntry> opened_notes;
     MainWindowState main_window{};
     std::vector<PopOutWindowState> popouts;
+    int viewer_font_size_dip = kDefaultViewerFontSizeDip;
 };
 
 }  // namespace pin_notes::core

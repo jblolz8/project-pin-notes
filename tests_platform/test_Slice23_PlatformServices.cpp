@@ -537,11 +537,11 @@ TEST(Slice23_TrayController, NullHwndGuardsMenuStructureAndCallbackClassificatio
     CHECK_EQ(TrayController::action_from_command_id(99999), TrayMenuAction::None);
 
     // Verify unchecked and checked Run on Startup menu state via Win32 menu inspection
-    // (Open, Window Mode submenu, Run on Startup, separator, Quit => 5 top-level items).
+    // (Open, Window Mode submenu, View submenu, Run on Startup, separator, Quit => 6 top-level items).
     {
         UniqueHMenu m_unchecked = TrayController::build_context_menu(false);
         REQUIRE(static_cast<bool>(m_unchecked));
-        CHECK_EQ(::GetMenuItemCount(m_unchecked.get()), 5);
+        CHECK_EQ(::GetMenuItemCount(m_unchecked.get()), 6);
         const UINT state =
             ::GetMenuState(m_unchecked.get(), TrayController::kMenuCmdToggleRunOnStartup, MF_BYCOMMAND);
         CHECK(state != static_cast<UINT>(-1));
@@ -550,7 +550,7 @@ TEST(Slice23_TrayController, NullHwndGuardsMenuStructureAndCallbackClassificatio
     {
         UniqueHMenu m_checked = TrayController::build_context_menu(true);
         REQUIRE(static_cast<bool>(m_checked));
-        CHECK_EQ(::GetMenuItemCount(m_checked.get()), 5);
+        CHECK_EQ(::GetMenuItemCount(m_checked.get()), 6);
         const UINT state =
             ::GetMenuState(m_checked.get(), TrayController::kMenuCmdToggleRunOnStartup, MF_BYCOMMAND);
         CHECK(state != static_cast<UINT>(-1));

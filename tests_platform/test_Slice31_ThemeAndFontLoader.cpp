@@ -94,10 +94,10 @@ TEST(Slice31_Theme, DefaultWin98PaletteOpaqueD2DColorsTypographyAndCopyConstants
     const D2D1_COLOR_F link_d2d = to_d2d_color(theme.palette.hyperlink);
     CHECK_EQ(link_d2d.a, 1.0f);
 
-    // Typography invariants (>= 16 DIP base body, 16 DIP code, H1..H6 non-increasing >= 16 DIP).
-    CHECK_EQ(kMinBaseBodyFontDip, 16.0f);
+    // Typography invariants (>= 12 DIP base body, 12 DIP code, H1..H6 non-increasing >= 12 DIP).
+    CHECK_EQ(kMinBaseBodyFontDip, 12.0f);
     CHECK(theme.typography.base_body_dip >= kMinBaseBodyFontDip);
-    CHECK_EQ(theme.typography.code_dip, 16.0f);
+    CHECK_EQ(theme.typography.code_dip, 12.0f);
     for (int level = 1; level <= 6; ++level) {
         CHECK(theme.typography.heading_dip(level) >= kMinBaseBodyFontDip);
         if (level > 1) {
@@ -197,14 +197,14 @@ TEST(Slice31_FontLoader, LoadsBundledIbmPlexStaticFontsInDirectWriteAndGdiAndUnl
     CHECK(!loader.using_bundled_fonts());
     CHECK_EQ(loader.loaded_font_count(), std::size_t{0});
     CHECK(loader.dwrite_collection() == nullptr);
-    CHECK(loader.base_body_font_dip() >= 16.0f);
+    CHECK(loader.base_body_font_dip() >= 12.0f);
 
     REQUIRE(loader.load_default(factory.get()));
     CHECK(loader.using_bundled_fonts());
     CHECK_EQ(loader.loaded_font_count(), std::size_t{5});
     CHECK(loader.sans_family_name() == L"IBM Plex Sans");
     CHECK(loader.mono_family_name() == L"IBM Plex Mono");
-    CHECK(loader.base_body_font_dip() >= 16.0f);
+    CHECK(loader.base_body_font_dip() >= 12.0f);
 
     IDWriteFontCollection* collection = loader.dwrite_collection();
     REQUIRE(collection != nullptr);

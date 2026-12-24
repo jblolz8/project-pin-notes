@@ -197,7 +197,7 @@ CoordinatorServices make_sandboxed_services() {
 
 TEST(Md2_Headings, CompactHeadingScaleAndMutedH6Render) {
     const Theme& theme = default_win98_theme();
-    constexpr std::array<float, 6> kExpected = {24.0f, 20.0f, 18.0f, 17.0f, 16.0f, 16.0f};
+    constexpr std::array<float, 6> kExpected = {18.0f, 16.0f, 14.0f, 13.0f, 12.0f, 12.0f};
     for (std::size_t i = 0; i < 6; ++i) {
         CHECK_EQ(theme.typography.heading_dips[i], kExpected[i]);
         CHECK_EQ(theme.typography.heading_dip(static_cast<int>(i + 1u)), kExpected[i]);
@@ -286,8 +286,8 @@ TEST(Md2_Headings, CompactHeadingScaleAndMutedH6Render) {
 
 TEST(Md2_InlineCode, Breathable14pxPillsHeadingScaleAndUtf16OffsetIntegrity) {
     const Theme& theme = default_win98_theme();
-    CHECK_EQ(theme.typography.inline_code_dip, 14.0f);
-    CHECK_EQ(theme.typography.code_dip, 16.0f);
+    CHECK_EQ(theme.typography.inline_code_dip, 11.0f);
+    CHECK_EQ(theme.typography.code_dip, 12.0f);
     CHECK_EQ(theme.palette.inline_code_bg, RGB(239, 236, 228));
     CHECK_EQ(theme.palette.inline_code_border, RGB(207, 203, 192));
 
@@ -338,13 +338,13 @@ TEST(Md2_InlineCode, Breathable14pxPillsHeadingScaleAndUtf16OffsetIntegrity) {
     //   38..39: "Go" (2 units)
     IDWriteTextLayout* tl = para.text_layout.get();
     CHECK(query_family_name(tl, 10u) == fonts.sans_family_name());
-    CHECK_EQ(query_font_size(tl, 10u), 14.0f);
+    CHECK_EQ(query_font_size(tl, 10u), 11.0f);
     CHECK(query_family_name(tl, 11u) == fonts.mono_family_name());
     CHECK(query_family_name(tl, 16u) == fonts.sans_family_name());
-    CHECK_EQ(query_font_size(tl, 16u), 14.0f);
-    CHECK_EQ(query_font_size(tl, 11u), 14.0f);
+    CHECK_EQ(query_font_size(tl, 16u), 11.0f);
+    CHECK_EQ(query_font_size(tl, 11u), 11.0f);
     CHECK(query_family_name(tl, 17u) == fonts.sans_family_name());
-    CHECK_EQ(query_font_size(tl, 17u), 16.0f);
+    CHECK_EQ(query_font_size(tl, 17u), 12.0f);
 
     // Verify Bold, Italic, Strikethrough, and Link offsets after emoji + padded inline code!
     {
@@ -400,13 +400,13 @@ TEST(Md2_InlineCode, Breathable14pxPillsHeadingScaleAndUtf16OffsetIntegrity) {
 
     // Heading inline code scales proportionally: std::max(inline_code_dip, h_size * 0.875f).
     // "Heading " is 8 UTF-16 units; padded code starts at index 8.
-    CHECK_EQ(query_font_size(layout.blocks[1].text_layout.get(), 8u), 24.0f * 0.875f);  // 21.0
-    CHECK_EQ(query_font_size(layout.blocks[2].text_layout.get(), 8u), 20.0f * 0.875f);  // 17.5
-    CHECK_EQ(query_font_size(layout.blocks[3].text_layout.get(), 8u), 14.0f);           // max(14, 14)
+    CHECK_EQ(query_font_size(layout.blocks[1].text_layout.get(), 8u), 18.0f * 0.875f);  // 15.75
+    CHECK_EQ(query_font_size(layout.blocks[2].text_layout.get(), 8u), 16.0f * 0.875f);  // 14.0
+    CHECK_EQ(query_font_size(layout.blocks[3].text_layout.get(), 8u), 11.0f);           // max(11, 10.5)
 
-    // Fenced code block remains 16.0f DIP monospace.
+    // Fenced code block remains 12.0f DIP monospace.
     REQUIRE(static_cast<bool>(layout.blocks[4].text_layout));
-    CHECK_EQ(query_font_size(layout.blocks[4].text_layout.get(), 0u), 16.0f);
+    CHECK_EQ(query_font_size(layout.blocks[4].text_layout.get(), 0u), 12.0f);
 
     // Offscreen render verifies #EFECE4 inline pill fill pixels inside pill rect.
     auto rt = create_dc_render_target(d2d.get());

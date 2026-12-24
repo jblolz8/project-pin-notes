@@ -12,16 +12,32 @@
 #include <windows.h>
 #include <d2d1.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
 
 namespace pin_notes::ui {
 
-inline constexpr float kMinBaseBodyFontDip = 16.0f;
+inline constexpr float kMinBaseBodyFontDip = 12.0f;
 inline constexpr float kNotePagePaddingXDip = 16.0f;
 inline constexpr float kNotePagePaddingYDip = 12.0f;
+
+// Shared viewer/editor font-size sanitization & custom-theme floor resolution.
+inline float sanitize_font_dip(float candidate,
+                               float min_dip = kMinBaseBodyFontDip) noexcept {
+    return (std::isfinite(candidate) && candidate >= min_dip) ? candidate : min_dip;
+}
+
+inline float resolve_effective_font_dip(float theme_dip,
+                                        float loader_dip,
+                                        float min_dip = kMinBaseBodyFontDip) noexcept {
+    const float safe_theme = sanitize_font_dip(theme_dip, min_dip);
+    const float safe_loader = sanitize_font_dip(loader_dip, min_dip);
+    return (std::max)(min_dip, (std::max)(safe_theme, safe_loader));
+}
 
 // Tunable default user-facing copy constants for DEC-013 and DEC-014.
 inline constexpr std::wstring_view kDefaultWatcherCapWarningText =
@@ -84,11 +100,11 @@ struct ThemePalette {
 };
 
 struct TypographyMetrics {
-    float base_body_dip = kMinBaseBodyFontDip;  // 16px minimum base body size
-    float code_dip = kMinBaseBodyFontDip;       // 16px fenced code & plain .txt size
-    float inline_code_dip = 14.0f;              // 14px inline backtick code pill size
+    float base_body_dip = kMinBaseBodyFontDip;  // 12px minimum/default base body size
+    float code_dip = kMinBaseBodyFontDip;       // 12px fenced code & plain .txt size
+    float inline_code_dip = 11.0f;              // 11px inline backtick code pill size
     float ui_chrome_dip = 12.0f;                // Compact Win98 title bar / chrome controls
-    std::array<float, 6> heading_dips = {24.0f, 20.0f, 18.0f, 17.0f, 16.0f, 16.0f};
+    std::array<float, 6> heading_dips = {18.0f, 16.0f, 14.0f, 13.0f, 12.0f, 12.0f};
 
     constexpr float heading_dip(int level) const noexcept {
         if (level <= 1) {

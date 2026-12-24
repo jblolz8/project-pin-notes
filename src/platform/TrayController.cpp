@@ -3,7 +3,9 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <array>
 #include <iterator>
+#include <limits>
 
 namespace pin_notes::platform {
 
@@ -92,12 +94,15 @@ bool TrayController::add_icon() {
 
 TrayMenuAction TrayController::show_context_menu(HWND hwnd,
                                                  bool run_on_startup_checked,
-                                                 core::LayerMode current_layer) const {
+                                                 core::LayerMode current_layer,
+                                                 int current_font_size_dip,
+                                                 int* out_font_size_dip) const {
     if (hwnd == nullptr || ::IsWindow(hwnd) == FALSE) {
         return TrayMenuAction::None;
     }
 
-    UniqueHMenu menu = build_context_menu(run_on_startup_checked, current_layer);
+    UniqueHMenu menu =
+        build_context_menu(run_on_startup_checked, current_layer, current_font_size_dip);
     if (!menu) {
         return TrayMenuAction::None;
     }
@@ -113,6 +118,12 @@ TrayMenuAction TrayController::show_context_menu(HWND hwnd,
         menu.get(), TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, hwnd, nullptr));
     ::PostMessageW(hwnd, WM_NULL, 0, 0);
 
+    if (const auto chosen_dip = font_size_from_command_id(cmd); chosen_dip.has_value()) {
+        if (out_font_size_dip != nullptr) {
+            *out_font_size_dip = *chosen_dip;
+        }
+        return TrayMenuAction::SetViewerFontSize;
+    }
     return action_from_command_id(cmd);
 }
 
@@ -138,11 +149,50 @@ TrayCallbackResult TrayController::classify_tray_callback(LPARAM lparam) noexcep
     }
 }
 
+UniqueHMenu TrayController::build_font_size_submenu(UINT base_cmd_id, int current_font_size_dip) {
+    constexpr std::size_t kPresetCount = core::kViewerFontSizePresetsDip.size();
+    static_assert(kPresetCount == 6u);
+    if (base_cmd_id > std::numeric_limits<UINT>::max() - static_cast<UINT>(kPresetCount - 1u)) {
+        return {};
+    }
+
+    UniqueHMenu sub(::CreatePopupMenu());
+    if (!sub) {
+        return {};
+    }
+
+    constexpr std::array<const wchar_t*, 6> kLabels = {
+        L"12px (Default)", L"13px", L"14px", L"16px", L"18px", L"20px",
+    };
+
+    const int normalized = core::normalize_viewer_font_size_dip(current_font_size_dip);
+    UINT active_cmd = base_cmd_id;
+    for (std::size_t i = 0; i < kPresetCount; ++i) {
+        const UINT cmd_id = base_cmd_id + static_cast<UINT>(i);
+        if (::AppendMenuW(sub.get(), MF_STRING, cmd_id, kLabels[i]) == FALSE) {
+            return {};
+        }
+        if (core::kViewerFontSizePresetsDip[i] == normalized) {
+            active_cmd = cmd_id;
+        }
+    }
+
+    if (::CheckMenuRadioItem(sub.get(), base_cmd_id,
+                             base_cmd_id + static_cast<UINT>(kPresetCount - 1u), active_cmd,
+                             MF_BYCOMMAND) == FALSE) {
+        return {};
+    }
+    return sub;
+}
+
 UniqueHMenu TrayController::build_context_menu(bool run_on_startup_checked,
-                                               core::LayerMode current_layer) {
+                                               core::LayerMode current_layer,
+                                               int current_font_size_dip) {
     UniqueHMenu menu(::CreatePopupMenu());
     UniqueHMenu layer_sub(::CreatePopupMenu());
-    if (!menu || !layer_sub) {
+    UniqueHMenu view_sub(::CreatePopupMenu());
+    UniqueHMenu font_sub = build_font_size_submenu(kMenuCmdFontSizeBase, current_font_size_dip);
+    if (!menu || !layer_sub || !view_sub || !font_sub) {
         return {};
     }
 
@@ -170,6 +220,12 @@ UniqueHMenu TrayController::build_context_menu(bool run_on_startup_checked,
         return {};
     }
 
+    if (::AppendMenuW(view_sub.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(font_sub.get()),
+                      L"Font Size") == FALSE) {
+        return {};
+    }
+    (void)font_sub.release();
+
     const UINT startup_flags =
         MF_STRING | (run_on_startup_checked ? static_cast<UINT>(MF_CHECKED)
                                             : static_cast<UINT>(MF_UNCHECKED));
@@ -183,6 +239,12 @@ UniqueHMenu TrayController::build_context_menu(bool run_on_startup_checked,
     // Ownership transfers to `menu` only after AppendMenuW succeeds (zero HMENU leak on failure).
     (void)layer_sub.release();
 
+    if (::AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(view_sub.get()), L"View") ==
+        FALSE) {
+        return {};
+    }
+    (void)view_sub.release();
+
     if (::AppendMenuW(menu.get(), startup_flags, kMenuCmdToggleRunOnStartup, L"Run on Startup") ==
             FALSE ||
         ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr) == FALSE ||
@@ -192,7 +254,28 @@ UniqueHMenu TrayController::build_context_menu(bool run_on_startup_checked,
     return menu;
 }
 
+std::optional<int> TrayController::font_size_from_command_id(UINT cmd_id,
+                                                             UINT base_cmd_id) noexcept {
+    constexpr std::size_t kPresetCount = core::kViewerFontSizePresetsDip.size();
+    static_assert(kPresetCount == 6u);
+    if (base_cmd_id >
+        (std::numeric_limits<UINT>::max)() - static_cast<UINT>(kPresetCount - 1u)) {
+        return std::nullopt;
+    }
+    if (cmd_id < base_cmd_id) {
+        return std::nullopt;
+    }
+    const UINT offset = cmd_id - base_cmd_id;
+    if (offset >= static_cast<UINT>(kPresetCount)) {
+        return std::nullopt;
+    }
+    return core::kViewerFontSizePresetsDip[offset];
+}
+
 TrayMenuAction TrayController::action_from_command_id(UINT cmd_id) noexcept {
+    if (font_size_from_command_id(cmd_id).has_value()) {
+        return TrayMenuAction::SetViewerFontSize;
+    }
     switch (cmd_id) {
         case kMenuCmdOpen:
             return TrayMenuAction::Open;

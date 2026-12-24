@@ -9,6 +9,7 @@
 #include "ui/PopOutWindow.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <unordered_set>
 #include <utility>
 
@@ -227,6 +228,9 @@ void AppCoordinator::hydrate_session_notes(const core::SessionSnapshot& snapshot
     quit_manifest_saved_ = false;
     cached_popout_states_.clear();
     loaded_main_window_state_ = snapshot.main_window;
+    const int restored_font_dip =
+        core::normalize_viewer_font_size_dip(snapshot.viewer_font_size_dip);
+    font_loader_.set_base_body_font_dip(static_cast<float>(restored_font_dip));
 
     std::vector<core::NoteRecord> restored_notes;
     restored_notes.reserve(snapshot.temp_notes.size() + snapshot.opened_notes.size());
@@ -362,6 +366,11 @@ void AppCoordinator::hydrate_session_notes(const core::SessionSnapshot& snapshot
     }
 
     sync_file_watcher();
+
+    MainWindow* active_mw = main_window_ ? main_window_.get() : registered_main_window_;
+    if (active_mw != nullptr && active_mw->hwnd() != nullptr) {
+        active_mw->refresh_viewer_typography();
+    }
 }
 
 core::SessionLoadResult AppCoordinator::load_and_hydrate_session(
@@ -415,6 +424,7 @@ core::SessionSnapshot AppCoordinator::build_session_snapshot() const {
     snap.format_version = core::kSessionFormatVersion;
     snap.next_note_id = store_.next_note_id();
     snap.active_note_id = active_note_id_;
+    snap.viewer_font_size_dip = viewer_font_size_dip();
 
     for (const core::NoteRecord& rec : store_.notes()) {
         if (rec.kind == core::NoteKind::Temporary) {
@@ -1002,6 +1012,41 @@ bool AppCoordinator::toggle_run_on_startup(HWND parent_hwnd) {
         return false;
     }
     return true;
+}
+
+int AppCoordinator::viewer_font_size_dip() const noexcept {
+    const float raw = font_loader_.base_body_font_dip();
+    const int rounded = std::isfinite(raw) ? static_cast<int>(std::lround(raw))
+                                           : core::kDefaultViewerFontSizeDip;
+    return core::normalize_viewer_font_size_dip(rounded);
+}
+
+bool AppCoordinator::set_viewer_font_size_dip(int dip) {
+    const int normalized = core::normalize_viewer_font_size_dip(dip);
+    const int current = viewer_font_size_dip();
+    const float raw_before = font_loader_.base_body_font_dip();
+    if (normalized == current &&
+        std::fabs(raw_before - static_cast<float>(normalized)) < 0.01f) {
+        return false;
+    }
+    font_loader_.set_base_body_font_dip(static_cast<float>(normalized));
+    (void)save_session_manifest();
+
+    MainWindow* active_mw = main_window_ ? main_window_.get() : registered_main_window_;
+    if (active_mw != nullptr && active_mw->hwnd() != nullptr) {
+        active_mw->refresh_viewer_typography();
+    }
+    for (const auto& [id, ptr] : popouts_) {
+        if (ptr && ptr->hwnd() != nullptr) {
+            ptr->refresh_viewer_typography();
+        }
+    }
+    return true;
+}
+
+bool AppCoordinator::step_viewer_font_size(int delta) {
+    return set_viewer_font_size_dip(
+        core::step_viewer_font_size_dip(viewer_font_size_dip(), delta));
 }
 
 void AppCoordinator::erase_pending_popout_state(core::NoteId id) noexcept {

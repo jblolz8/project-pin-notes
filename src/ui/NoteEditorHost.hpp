@@ -73,6 +73,7 @@ public:
     float dpi_scale() const noexcept;
     void set_theme(const Theme* theme) noexcept;
     void set_monospace(bool monospace) noexcept;
+    void refresh_font() noexcept;
     HFONT font_handle() const noexcept;
 
     bool undo() noexcept;

@@ -48,6 +48,8 @@ constexpr UINT kCmdCtxSetDisplayName = 2107;
 constexpr UINT kCmdCtxLockViewOnly = 2108;
 constexpr UINT kCmdCtxLockReadOnly = 2109;
 
+constexpr UINT kCmdViewFontSizeBase = 2200;  // 2200..2205 for {12, 13, 14, 16, 18, 20}
+
 std::wstring build_main_window_caption(const core::NoteRecord* active_rec) {
     std::wstring caption = L"Pin Notes";
     if (active_rec != nullptr) {
@@ -502,10 +504,20 @@ void MainWindow::recompute_layout(bool defer_children, bool rebuild_view_layout)
 
         const int fpad = std::max(2, dip_to_px(3.0f, scale));
         const int fb_h = std::max(14, static_cast<int>(left_header_px_.bottom - left_header_px_.top) - fpad * 2);
-        const int fb_w = dip_to_px(44.0f, scale);
+        const int file_w = dip_to_px(38.0f, scale);
+        const int view_w = dip_to_px(40.0f, scale);
+        const int btn_gap = std::max(2, dip_to_px(3.0f, scale));
         btn_file_px_ = RECT{left_header_px_.left + fpad, left_header_px_.top + fpad,
-                            std::min<LONG>(left_header_px_.right, left_header_px_.left + fpad + fb_w),
+                            std::min<LONG>(left_header_px_.right, left_header_px_.left + fpad + file_w),
                             left_header_px_.top + fpad + fb_h};
+        const int view_left = static_cast<int>(btn_file_px_.right) + btn_gap;
+        if (view_left < left_header_px_.right) {
+            btn_view_px_ = RECT{view_left, left_header_px_.top + fpad,
+                                std::min<LONG>(left_header_px_.right, view_left + view_w),
+                                left_header_px_.top + fpad + fb_h};
+        } else {
+            btn_view_px_ = RECT{};
+        }
 
         const int sp_pad = dip_to_px(4.0f, scale);
         const int search_h = dip_to_px(kSearchBarHeightDip, scale);
@@ -525,6 +537,7 @@ void MainWindow::recompute_layout(bool defer_children, bool rebuild_view_layout)
         left_panel_px_ = RECT{};
         left_header_px_ = RECT{};
         btn_file_px_ = RECT{};
+        btn_view_px_ = RECT{};
         search_well_px_ = RECT{};
         left_list_px_ = RECT{};
     }
@@ -879,6 +892,30 @@ void MainWindow::set_dialog_hooks(MainWindowDialogHooks hooks) {
     dialog_hooks_ = std::move(hooks);
 }
 
+void MainWindow::refresh_viewer_typography() noexcept {
+    info_tip_.hide();
+    note_pane_.refresh_typography();
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+        recompute_layout(true);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+platform::UniqueHMenu MainWindow::build_view_menu() const {
+    platform::UniqueHMenu menu(::CreatePopupMenu());
+    platform::UniqueHMenu font_sub = platform::TrayController::build_font_size_submenu(
+        kCmdViewFontSizeBase, coordinator_.viewer_font_size_dip());
+    if (!menu || !font_sub) {
+        return {};
+    }
+    if (::AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(font_sub.get()),
+                      L"Font Size") == FALSE) {
+        return {};
+    }
+    (void)font_sub.release();
+    return menu;
+}
+
 core::MainWindowState MainWindow::capture_window_state() const noexcept {
     core::MainWindowState st{};
     st.visible = (hwnd_ != nullptr && ::IsWindowVisible(hwnd_) != FALSE);
@@ -1028,6 +1065,16 @@ void MainWindow::paint_left_panel(HDC dc,
             ::OffsetRect(&lrc, 1, 1);
         }
         ::DrawTextW(dc, L"File", 4, &lrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    if (!is_empty_rect(btn_view_px_)) {
+        ::FillRect(dc, &btn_view_px_, brush_chrome_.get());
+        draw_bevel(dc, btn_view_px_, pressed_view_btn_, pen_hi_.get(), pen_face_.get(),
+                   pen_sh_.get(), pen_dark_.get());
+        RECT lrc = btn_view_px_;
+        if (pressed_view_btn_) {
+            ::OffsetRect(&lrc, 1, 1);
+        }
+        ::DrawTextW(dc, L"View", 4, &lrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     // Search bar sunken well with Search icon, placeholder, and inline 'x' clear button.
@@ -1564,6 +1611,23 @@ void MainWindow::show_file_menu() {
     }
 }
 
+void MainWindow::show_view_menu() {
+    platform::UniqueHMenu menu = build_view_menu();
+    if (!menu) {
+        return;
+    }
+    POINT pt{btn_view_px_.left, btn_view_px_.bottom};
+    ::ClientToScreen(hwnd_, &pt);
+    const UINT cmd = static_cast<UINT>(::TrackPopupMenuEx(
+        menu.get(), TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x, pt.y, hwnd_, nullptr));
+    if (const auto chosen_dip =
+            platform::TrayController::font_size_from_command_id(cmd, kCmdViewFontSizeBase);
+        chosen_dip.has_value()) {
+        (void)coordinator_.set_viewer_font_size_dip(*chosen_dip);
+    }
+}
+
 bool MainWindow::action_set_note_lock_mode(core::NoteId id, core::NoteLockMode target_mode) {
     if (!core::is_valid_lock_mode(target_mode)) {
         return false;
@@ -1922,7 +1986,7 @@ bool MainWindow::translate_shortcut_message(const MSG& msg) {
     }
     const bool is_repeat = (static_cast<std::uintptr_t>(msg.lParam) & (std::uintptr_t{1} << 30)) != 0;
     if (is_repeat) {
-        return false;
+        return classify_viewer_zoom_shortcut(msg.wParam, ctrl, shift) != ViewerZoomAction::None;
     }
     return handle_shortcut(msg.wParam, ctrl, shift);
 }
@@ -1930,6 +1994,18 @@ bool MainWindow::translate_shortcut_message(const MSG& msg) {
 bool MainWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
     if (!ctrl) {
         return false;
+    }
+    if (const ViewerZoomAction zoom = classify_viewer_zoom_shortcut(vk, ctrl, shift);
+        zoom != ViewerZoomAction::None) {
+        info_tip_.hide();
+        if (zoom == ViewerZoomAction::StepUp) {
+            (void)coordinator_.step_viewer_font_size(+1);
+        } else if (zoom == ViewerZoomAction::StepDown) {
+            (void)coordinator_.step_viewer_font_size(-1);
+        } else {
+            (void)coordinator_.set_viewer_font_size_dip(core::kDefaultViewerFontSizeDip);
+        }
+        return true;
     }
     if (!shift) {
         switch (vk) {
@@ -2035,9 +2111,11 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             restore_or_focus();
         } else if (cb == platform::TrayCallbackResult::ContextMenuRequested) {
             const bool startup_on = coordinator_.is_run_on_startup_enabled();
+            int chosen_font_dip = 0;
             const platform::TrayMenuAction action =
                 coordinator_.tray_controller().show_context_menu(
-                    hwnd, startup_on, layer_manager_.requested_layer());
+                    hwnd, startup_on, layer_manager_.requested_layer(),
+                    coordinator_.viewer_font_size_dip(), &chosen_font_dip);
             switch (action) {
                 case platform::TrayMenuAction::Open:
                     restore_or_focus();
@@ -2050,6 +2128,11 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     break;
                 case platform::TrayMenuAction::SetLayerDesktopPinned:
                     apply_tray_layer_mode(core::LayerMode::DesktopPinned);
+                    break;
+                case platform::TrayMenuAction::SetViewerFontSize:
+                    if (chosen_font_dip > 0) {
+                        (void)coordinator_.set_viewer_font_size_dip(chosen_font_dip);
+                    }
                     break;
                 case platform::TrayMenuAction::ToggleRunOnStartup:
                     (void)coordinator_.toggle_run_on_startup(hwnd);
@@ -2343,6 +2426,12 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (pt_in_rect(btn_view_px_, x, y)) {
+                pressed_view_btn_ = true;
+                ::SetCapture(hwnd);
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (search_bar_.handle_lbutton_down(x, y)) {
                 return 0;
             }
@@ -2445,6 +2534,15 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 }
                 return 0;
             }
+            if (pressed_view_btn_) {
+                pressed_view_btn_ = false;
+                ::ReleaseCapture();
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                if (pt_in_rect(btn_view_px_, x, y)) {
+                    show_view_menu();
+                }
+                return 0;
+            }
             if (search_bar_.handle_lbutton_up(x, y)) {
                 return 0;
             }
@@ -2511,6 +2609,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             }
             pressed_title_button_ = -1;
             pressed_file_btn_ = false;
+            pressed_view_btn_ = false;
             pressed_new_btn_ = false;
             search_bar_.handle_capture_changed();
             note_pane_.handle_capture_changed();

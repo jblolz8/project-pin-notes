@@ -837,7 +837,7 @@ TEST(Slice33_Scale, DpiThemeMonospaceAndRecreateChurnZeroLeakNoDrift) {
     LOGFONTW lf0{};
     REQUIRE(::GetObjectW(editor.font_handle(), sizeof(lf0), &lf0) == sizeof(lf0));
     const LONG h100 = std::abs(lf0.lfHeight);
-    CHECK(h100 >= 16);
+    CHECK(h100 >= 12);
 
     // Warm up RichEdit's bounded internal font-metric cache across the 7 DPI scales x 2 families
     // so steady-state leak detection below catches any unbounded HFONT/GDI handle leak.
@@ -870,7 +870,7 @@ TEST(Slice33_Scale, DpiThemeMonospaceAndRecreateChurnZeroLeakNoDrift) {
         REQUIRE(editor.font_handle() != nullptr);
         LOGFONTW lf{};
         REQUIRE(::GetObjectW(editor.font_handle(), sizeof(lf), &lf) == sizeof(lf));
-        CHECK(std::abs(lf.lfHeight) >= 16);
+        CHECK(std::abs(lf.lfHeight) >= 12);
         CHECK_EQ(edit_calls, std::size_t{1});
         CHECK(editor.can_undo());
     }

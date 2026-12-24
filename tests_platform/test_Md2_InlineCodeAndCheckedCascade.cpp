@@ -275,11 +275,11 @@ TEST(Md2_InlineCode, LinksContainingCodeEmojiCodeBoldCodeAndSyntheticEmptyOrInva
         }
 
         CHECK(query_family_name(tl, 5u) == fonts.mono_family_name());
-        CHECK_EQ(query_font_size(tl, 5u), 14.0f);
+        CHECK_EQ(query_font_size(tl, 5u), 11.0f);
         CHECK(query_family_name(tl, 0u) == fonts.sans_family_name());
-        CHECK_EQ(query_font_size(tl, 0u), 16.0f);
+        CHECK_EQ(query_font_size(tl, 0u), 12.0f);
         CHECK(query_family_name(tl, 10u) == fonts.sans_family_name());
-        CHECK_EQ(query_font_size(tl, 10u), 16.0f);
+        CHECK_EQ(query_font_size(tl, 10u), 12.0f);
 
         REQUIRE(p0.inline_code_rects.size() == 1u);
         const RectDip& mid_pill = p0.inline_code_rects[0];
@@ -313,12 +313,12 @@ TEST(Md2_InlineCode, LinksContainingCodeEmojiCodeBoldCodeAndSyntheticEmptyOrInva
         DWRITE_FONT_WEIGHT w_a = DWRITE_FONT_WEIGHT_NORMAL;
         DWRITE_FONT_WEIGHT w_b = DWRITE_FONT_WEIGHT_NORMAL;
         CHECK(query_family_name(tl, 8u) == fonts.mono_family_name());
-        CHECK_EQ(query_font_size(tl, 8u), 14.0f);
+        CHECK_EQ(query_font_size(tl, 8u), 11.0f);
         CHECK(query_font_weight(tl, 8u, w_a));
         CHECK_EQ(w_a, DWRITE_FONT_WEIGHT_MEDIUM);
 
         CHECK(query_family_name(tl, 11u) == fonts.mono_family_name());
-        CHECK_EQ(query_font_size(tl, 11u), 14.0f);
+        CHECK_EQ(query_font_size(tl, 11u), 11.0f);
         CHECK(query_font_weight(tl, 11u, w_b));
         CHECK_EQ(w_b, DWRITE_FONT_WEIGHT_BOLD);
     }
@@ -549,7 +549,7 @@ TEST(Md2_InlineCode, Scale64CyclesUtf16DriftHeadingScalingReflowAndDeviceLoss) {
     for (std::size_t c : std::array<std::size_t, 3>{0u, 31u, 63u}) {
         const CycleOffsets& co = offsets[c];
         CHECK(query_family_name(b0_tl, co.code_pos) == fonts.mono_family_name());
-        CHECK_EQ(query_font_size(b0_tl, co.code_pos), 14.0f);
+        CHECK_EQ(query_font_size(b0_tl, co.code_pos), 11.0f);
 
         DWRITE_FONT_WEIGHT w = DWRITE_FONT_WEIGHT_NORMAL;
         CHECK(query_font_weight(b0_tl, co.bold_pos, w));
@@ -575,7 +575,7 @@ TEST(Md2_InlineCode, Scale64CyclesUtf16DriftHeadingScalingReflowAndDeviceLoss) {
         const LaidOutBlock& hblk = wide1.blocks[static_cast<std::size_t>(lvl)];
         REQUIRE(static_cast<bool>(hblk.text_layout));
         const float expected_sz =
-            std::max(14.0f, theme.typography.heading_dip(lvl) * 0.875f);
+            std::max(theme.typography.inline_code_dip, theme.typography.heading_dip(lvl) * 0.875f);
         CHECK_EQ(query_font_size(hblk.text_layout.get(), 4u), expected_sz);
         CHECK(query_family_name(hblk.text_layout.get(), 4u) == fonts.mono_family_name());
     }

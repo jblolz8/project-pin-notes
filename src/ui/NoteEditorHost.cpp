@@ -80,21 +80,15 @@ float sanitize_dpi_scale(float dpi_scale) noexcept {
     return std::clamp(dpi_scale, kMinEditorDpiScale, kMaxEditorDpiScale);
 }
 
-float sanitize_font_dip(float candidate) noexcept {
-    return (std::isfinite(candidate) && candidate >= kMinBaseBodyFontDip) ? candidate
-                                                                          : kMinBaseBodyFontDip;
-}
-
 // Matches MarkdownRenderer::build_layout font-size resolution across View <-> Edit mode toggles.
 float resolve_editor_font_dip(const FontLoader* font_loader,
                               const Theme& theme,
                               bool monospace) noexcept {
-    const float theme_dip = sanitize_font_dip(
-        monospace ? theme.typography.code_dip : theme.typography.base_body_dip);
-    const float loader_dip =
-        (font_loader != nullptr) ? sanitize_font_dip(font_loader->base_body_font_dip())
-                                 : kMinBaseBodyFontDip;
-    return std::max({kMinBaseBodyFontDip, theme_dip, loader_dip});
+    const float raw_theme =
+        monospace ? theme.typography.code_dip : theme.typography.base_body_dip;
+    const float raw_loader =
+        (font_loader != nullptr) ? font_loader->base_body_font_dip() : kMinBaseBodyFontDip;
+    return resolve_effective_font_dip(raw_theme, raw_loader);
 }
 
 LRESULT query_text_length_utf16(HWND hwnd) noexcept {
@@ -314,6 +308,13 @@ void NoteEditorHost::set_monospace(bool monospace) noexcept {
         return;
     }
     monospace_ = monospace;
+    if (is_created()) {
+        apply_font_and_theme();
+        apply_formatting_rect();
+    }
+}
+
+void NoteEditorHost::refresh_font() noexcept {
     if (is_created()) {
         apply_font_and_theme();
         apply_formatting_rect();

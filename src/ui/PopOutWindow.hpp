@@ -74,6 +74,7 @@ public:
     void paint_to_dc(HDC target_dc);
 
     void refresh_watcher_banner();
+    void refresh_viewer_typography() noexcept;
     void set_dialog_hooks(PopOutDialogHooks hooks);
 
     core::PopOutWindowState capture_window_state() const noexcept;

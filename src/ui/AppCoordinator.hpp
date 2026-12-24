@@ -40,6 +40,37 @@ inline constexpr std::string_view kSessionManifestBackupRelPath = "session.ini.b
 class MainWindow;
 class PopOutWindow;
 
+enum class ViewerZoomAction {
+    None,
+    StepUp,
+    StepDown,
+    Reset,
+};
+
+constexpr ViewerZoomAction classify_viewer_zoom_shortcut(WPARAM vk,
+                                                         bool ctrl,
+                                                         bool shift) noexcept {
+    if (!ctrl) {
+        return ViewerZoomAction::None;
+    }
+    if (shift) {
+        return (vk == VK_OEM_PLUS) ? ViewerZoomAction::StepUp : ViewerZoomAction::None;
+    }
+    switch (vk) {
+        case VK_OEM_PLUS:
+        case VK_ADD:
+            return ViewerZoomAction::StepUp;
+        case VK_OEM_MINUS:
+        case VK_SUBTRACT:
+            return ViewerZoomAction::StepDown;
+        case '0':
+        case VK_NUMPAD0:
+            return ViewerZoomAction::Reset;
+        default:
+            return ViewerZoomAction::None;
+    }
+}
+
 enum class OpenFileStatus {
     Ok,
     AlreadyOpen,
@@ -157,6 +188,12 @@ public:
     // Run-on-startup toggle with DEC-014 policy-blocked feedback alert.
     bool is_run_on_startup_enabled() const;
     bool toggle_run_on_startup(HWND parent_hwnd);
+
+    // Single-source viewer typography preset mutation (persists session.ini & live-refreshes
+    // MainWindow silently without showing it plus all live PopOutWindows).
+    int viewer_font_size_dip() const noexcept;
+    bool set_viewer_font_size_dip(int dip);
+    bool step_viewer_font_size(int delta);
 
     // Pop-Out Note Window lifecycle, multi-window shortcut routing & session integration.
     PopOutWindow* open_or_focus_popout(core::NoteId id,

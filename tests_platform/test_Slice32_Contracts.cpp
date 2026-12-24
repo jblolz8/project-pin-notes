@@ -365,7 +365,7 @@ TEST(Slice32_Contracts, BuildLayout_AppliesExactUtf16StylesCombinedFlagsHeadings
     REQUIRE(code_block != nullptr);
     REQUIRE(code_block->text_layout.get() != nullptr);
     CHECK(query_family_name(code_block->text_layout.get(), 0u) == fonts.mono_family_name());
-    CHECK(query_font_size(code_block->text_layout.get(), 0u) >= 16.0f);
+    CHECK(query_font_size(code_block->text_layout.get(), 0u) >= 12.0f);
     CHECK(!code_block->well_rect.empty());
     CHECK(code_block->text_origin_x > code_block->well_rect.x);
     CHECK(code_block->text_origin_y > code_block->well_rect.y);
@@ -403,12 +403,12 @@ TEST(Slice32_Contracts, CustomThemePaletteTypographyFloorAndSystemOnlyFontLoader
         REQUIRE(sys_layout.blocks[1].text_layout.get() != nullptr);
 
         CHECK(query_family_name(sys_layout.blocks[0].text_layout.get(), 0u) == L"Segoe UI");
-        CHECK(query_font_size(sys_layout.blocks[0].text_layout.get(), 0u) >= 16.0f);
+        CHECK(query_font_size(sys_layout.blocks[0].text_layout.get(), 0u) >= 12.0f);
         CHECK(query_family_name(sys_layout.blocks[0].text_layout.get(), 6u) == L"Consolas");
         CHECK_EQ(query_font_size(sys_layout.blocks[0].text_layout.get(), 6u),
                  ui::default_win98_theme().typography.inline_code_dip);
         CHECK(query_family_name(sys_layout.blocks[1].text_layout.get(), 0u) == L"Consolas");
-        CHECK(query_font_size(sys_layout.blocks[1].text_layout.get(), 0u) >= 16.0f);
+        CHECK(query_font_size(sys_layout.blocks[1].text_layout.get(), 0u) >= 12.0f);
 
         constexpr std::string_view kPlain = "plain";
         const core::ParsedDocument plain_doc =
@@ -420,7 +420,7 @@ TEST(Slice32_Contracts, CustomThemePaletteTypographyFloorAndSystemOnlyFontLoader
         REQUIRE(plain_layout.blocks.size() == 1u);
         REQUIRE(plain_layout.blocks[0].text_layout.get() != nullptr);
         CHECK(query_family_name(plain_layout.blocks[0].text_layout.get(), 0u) == L"Consolas");
-        CHECK(query_font_size(plain_layout.blocks[0].text_layout.get(), 0u) >= 16.0f);
+        CHECK(query_font_size(plain_layout.blocks[0].text_layout.get(), 0u) >= 12.0f);
     }
 
     // Part B: Custom Theme sub-floor clamp, base body bump to 24 DIP, and custom palette render.
@@ -477,7 +477,7 @@ TEST(Slice32_Contracts, CustomThemePaletteTypographyFloorAndSystemOnlyFontLoader
               ui::kMinBaseBodyFontDip);
         CHECK(query_font_size(layout_16.blocks[1].text_layout.get(), 0u) >=
               ui::kMinBaseBodyFontDip);
-        CHECK(query_font_size(layout_16.blocks[1].text_layout.get(), 5u) >= 14.0f);
+        CHECK(query_font_size(layout_16.blocks[1].text_layout.get(), 5u) >= 10.5f);
         CHECK(query_font_size(layout_16.blocks[3].text_layout.get(), 0u) >=
               ui::kMinBaseBodyFontDip);
         CHECK(query_font_size(plain_16.blocks[0].text_layout.get(), 0u) >=

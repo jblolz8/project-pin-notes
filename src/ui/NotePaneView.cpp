@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace pin_notes::ui {
@@ -14,7 +15,7 @@ namespace {
 constexpr float kHeaderHeightDip = 28.0f;
 constexpr float kBannerHeightDip = 28.0f;
 constexpr float kScrollbarWidthDip = 16.0f;
-constexpr float kChapterRowHeightDip = 22.0f;
+constexpr float kChapterMinRowHeightDip = 22.0f;
 constexpr float kChapterHeaderHeightDip = 24.0f;
 constexpr float kWheelScrollStepDip = 48.0f;
 constexpr UINT kCodeCopyFeedbackMs = 1200u;
@@ -88,6 +89,8 @@ void NotePaneView::destroy() noexcept {
     invalidate_layout_cache();
     parsed_doc_ = {};
     view_layout_ = {};
+    chapter_rows_.clear();
+    chapters_total_height_px_ = 0;
     pressed_button_ = PaneButton::None;
     dragging_thumb_ = false;
 }
@@ -100,6 +103,16 @@ void NotePaneView::set_dpi_scale(float dpi_scale) noexcept {
     dpi_scale_ = sanitize_dpi(dpi_scale);
     rebuild_gdi_resources(dpi_scale_);
     editor_host_.set_dpi_scale(dpi_scale_);
+    chapters_layout_valid_ = false;
+}
+
+void NotePaneView::refresh_typography() noexcept {
+    layout_valid_ = false;
+    cache_full_content_height_known_ = false;
+    editor_host_.refresh_font();
+    if (parent_hwnd_ != nullptr && ::IsWindow(parent_hwnd_) != FALSE) {
+        ::InvalidateRect(parent_hwnd_, nullptr, FALSE);
+    }
 }
 
 void NotePaneView::set_watcher_warning(std::wstring warning_text) {
@@ -140,6 +153,15 @@ void NotePaneView::invalidate_layout_cache() noexcept {
     parsed_valid_ = false;
     layout_valid_ = false;
     cache_full_content_height_known_ = false;
+    chapters_layout_valid_ = false;
+}
+
+float NotePaneView::current_body_font_dip() const noexcept {
+    const float raw_theme =
+        (theme_ != nullptr) ? theme_->typography.base_body_dip : kMinBaseBodyFontDip;
+    const float raw_loader =
+        (font_loader_ != nullptr) ? font_loader_->base_body_font_dip() : kMinBaseBodyFontDip;
+    return resolve_effective_font_dip(raw_theme, raw_loader);
 }
 
 void NotePaneView::clear_copy_feedback() noexcept {
@@ -174,6 +196,8 @@ void NotePaneView::bind_note(const core::NoteStore& store, core::NoteId note_id)
         invalidate_layout_cache();
         parsed_doc_ = {};
         view_layout_ = {};
+        chapter_rows_.clear();
+        chapters_total_height_px_ = 0;
         editor_host_.clear_note();
         editor_host_.set_visible(false);
         return;
@@ -326,7 +350,7 @@ bool NotePaneView::jump_to_heading(const core::NoteStore& store, std::size_t hea
         return false;
     }
     view_scroll_y_dip_ = *target_y;
-    clamp_scrolls();
+    clamp_view_scroll();
     compute_scrollbar_geometry();
     return true;
 }
@@ -336,7 +360,7 @@ void NotePaneView::scroll_view_by(float delta_dip) {
         return;
     }
     view_scroll_y_dip_ += delta_dip;
-    clamp_scrolls();
+    clamp_view_scroll();
     compute_scrollbar_geometry();
 }
 
@@ -345,7 +369,7 @@ void NotePaneView::scroll_chapters_by(float delta_dip) {
         return;
     }
     chapters_scroll_y_dip_ += delta_dip;
-    clamp_scrolls();
+    clamp_chapters_scroll();
 }
 
 HDWP NotePaneView::update_layout(const core::NoteStore& store,
@@ -526,19 +550,31 @@ HDWP NotePaneView::update_layout(const core::NoteStore& store,
     }
 
     // In Edit Mode with Chapters visible, parse headings only without building invisible ViewLayout.
+    // Always rebuild Chapters row wrapping (even when rebuild_view_layout == false during splitter drag).
     if (rec != nullptr && !edit_mode_) {
         if (rebuild_view_layout) {
             ensure_layout_up_to_date(store);
+            if (show_chapters_panel_) {
+                ensure_chapters_layout_up_to_date();
+                clamp_scrolls();
+            } else {
+                ensure_chapters_layout_up_to_date();
+            }
         } else if (show_chapters_panel_) {
             ensure_parsed_up_to_date(store);
+            ensure_chapters_layout_up_to_date();
             clamp_scrolls();
+        } else {
+            ensure_chapters_layout_up_to_date();
         }
     } else if (rec != nullptr && show_chapters_panel_) {
         ensure_parsed_up_to_date(store);
+        ensure_chapters_layout_up_to_date();
         clamp_scrolls();
         view_area_px_ = content_px_;
         has_scrollbar_ = false;
     } else {
+        ensure_chapters_layout_up_to_date();
         view_area_px_ = content_px_;
         has_scrollbar_ = false;
     }
@@ -592,10 +628,12 @@ void NotePaneView::ensure_layout_up_to_date(const core::NoteStore& store) {
     const int content_h_px = std::max<int>(0, static_cast<int>(content_px_.bottom - content_px_.top));
     const float full_w_dip = std::max(64.0f, static_cast<float>(content_w_px) / dpi_scale_);
     const float view_h_dip = static_cast<float>(content_h_px) / dpi_scale_;
+    const float live_body_font_dip = current_body_font_dip();
 
     const bool doc_matches = layout_valid_ && cache_note_id_ == rec->id &&
                              cache_content_revision_ == rec->content_revision &&
-                             cache_format_ == fmt;
+                             cache_format_ == fmt &&
+                             std::fabs(cache_body_font_dip_ - live_body_font_dip) < 0.01f;
     const bool width_matches = doc_matches && std::fabs(cache_full_width_dip_ - full_w_dip) < 0.25f;
     const int sb_w_px = dip_to_px(kScrollbarWidthDip, dpi_scale_);
     const bool can_have_scrollbar = !edit_mode_ && view_h_dip > 1.0f &&
@@ -635,6 +673,7 @@ void NotePaneView::ensure_layout_up_to_date(const core::NoteStore& store) {
         cache_full_content_height_dip_ = full_h;
         cache_full_content_height_known_ = full_h_known;
         cache_viewport_width_dip_ = chosen_w;
+        cache_body_font_dip_ = live_body_font_dip;
         cache_has_scrollbar_ = actual_sb;
         layout_valid_ = true;
     } else if (!cache_has_scrollbar_) {
@@ -662,7 +701,7 @@ void NotePaneView::ensure_layout_up_to_date(const core::NoteStore& store) {
         }
     }
 
-    clamp_scrolls();
+    clamp_view_scroll();
     compute_scrollbar_geometry();
 }
 
@@ -717,32 +756,141 @@ float NotePaneView::max_view_scroll_dip() const noexcept {
     return std::max(0.0f, view_layout_.content_height_dip - view_h_dip);
 }
 
+void NotePaneView::ensure_chapters_layout_up_to_date() {
+    const int list_w_px =
+        std::max<int>(0, static_cast<int>(chapters_list_px_.right - chapters_list_px_.left));
+    if (!show_chapters_panel_ || !parsed_valid_) {
+        chapter_rows_.clear();
+        chapters_total_height_px_ = 0;
+        chapters_layout_valid_ = false;
+        return;
+    }
+    if (parsed_doc_.headings.empty() || list_w_px <= 0) {
+        chapter_rows_.clear();
+        chapters_total_height_px_ = 0;
+        chapters_cache_note_id_ = parsed_note_id_;
+        chapters_cache_revision_ = parsed_content_revision_;
+        chapters_cache_format_ = parsed_format_;
+        chapters_cache_width_px_ = list_w_px;
+        chapters_cache_dpi_scale_ = dpi_scale_;
+        chapters_layout_valid_ = true;
+        return;
+    }
+
+    if (chapters_layout_valid_ && chapters_cache_note_id_ == parsed_note_id_ &&
+        chapters_cache_revision_ == parsed_content_revision_ &&
+        chapters_cache_format_ == parsed_format_ && chapters_cache_width_px_ == list_w_px &&
+        std::fabs(chapters_cache_dpi_scale_ - dpi_scale_) < 0.001f) {
+        return;
+    }
+
+    chapter_rows_.clear();
+    chapter_rows_.reserve(parsed_doc_.headings.size());
+
+    const int list_pad_y = dip_to_px(4.0f, dpi_scale_);
+    const int base_indent = dip_to_px(6.0f, dpi_scale_);
+    const int right_pad = dip_to_px(6.0f, dpi_scale_);
+    const int row_pad_y = std::max(2, dip_to_px(3.0f, dpi_scale_));
+    const int min_row_h = std::max(16, dip_to_px(kChapterMinRowHeightDip, dpi_scale_));
+    const int usable_right = std::max(1, list_w_px - right_pad);
+    const int min_text_w =
+        std::min(std::max(1, usable_right - base_indent), dip_to_px(48.0f, dpi_scale_));
+    const int max_indent = std::max(0, usable_right - min_text_w);
+
+    platform::UniqueMemoryDc mem_dc(::CreateCompatibleDC(nullptr));
+    HGDIOBJ old_font = nullptr;
+    int fallback_line_h = std::max(12, dip_to_px(14.0f, dpi_scale_));
+    if (mem_dc && font_ui_) {
+        old_font = ::SelectObject(mem_dc.get(), font_ui_.get());
+        TEXTMETRICW tm{};
+        if (::GetTextMetricsW(mem_dc.get(), &tm) != FALSE && tm.tmHeight > 0) {
+            fallback_line_h = static_cast<int>(tm.tmHeight);
+        }
+    }
+
+    std::int64_t cursor_y = list_pad_y;
+    constexpr std::int64_t kMaxInt = static_cast<std::int64_t>((std::numeric_limits<int>::max)());
+    for (std::size_t i = 0; i < parsed_doc_.headings.size(); ++i) {
+        const core::ChapterHeading& h = parsed_doc_.headings[i];
+        const int level = std::clamp<int>(static_cast<int>(h.level), 1, 6);
+        const int raw_indent =
+            dip_to_px(6.0f + static_cast<float>(level - 1) * 10.0f, dpi_scale_);
+        const int text_left = std::clamp(raw_indent, 0, max_indent);
+        const int text_right = std::max(text_left + 1, usable_right);
+        const int text_w = std::max(1, text_right - text_left);
+
+        std::wstring wide_label;
+        if (auto conv = platform::utf8_to_wide(h.plain_text); conv.has_value()) {
+            wide_label = std::move(*conv);
+        } else {
+            wide_label = L"\uFFFD";
+        }
+
+        int measured_h = fallback_line_h;
+        if (mem_dc && !wide_label.empty()) {
+            RECT calc_rc{0, 0, text_w, 0};
+            const int res = ::DrawTextW(
+                mem_dc.get(), wide_label.c_str(), static_cast<int>(wide_label.size()), &calc_rc,
+                DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+            if (res > 0) {
+                measured_h = std::max(fallback_line_h,
+                                      static_cast<int>(calc_rc.bottom - calc_rc.top));
+            }
+        }
+
+        const int row_h = std::max(min_row_h, measured_h + row_pad_y * 2);
+        ChapterRowLayout row{};
+        row.top_px = static_cast<int>(std::min(cursor_y, kMaxInt));
+        row.height_px = row_h;
+        row.text_left_px = text_left;
+        row.text_right_px = text_right;
+        row.heading_level = level;
+        row.heading_index = i;
+        row.wide_label = std::move(wide_label);
+        chapter_rows_.push_back(std::move(row));
+        cursor_y = std::min(kMaxInt, cursor_y + static_cast<std::int64_t>(row_h));
+    }
+
+    if (mem_dc && old_font != nullptr) {
+        ::SelectObject(mem_dc.get(), old_font);
+    }
+
+    chapters_total_height_px_ =
+        static_cast<int>(std::min(kMaxInt, cursor_y + static_cast<std::int64_t>(list_pad_y)));
+    chapters_cache_note_id_ = parsed_note_id_;
+    chapters_cache_revision_ = parsed_content_revision_;
+    chapters_cache_format_ = parsed_format_;
+    chapters_cache_width_px_ = list_w_px;
+    chapters_cache_dpi_scale_ = dpi_scale_;
+    chapters_layout_valid_ = true;
+}
+
 float NotePaneView::max_chapters_scroll_dip() const noexcept {
     const int list_h_px =
         std::max<int>(0, static_cast<int>(chapters_list_px_.bottom - chapters_list_px_.top));
-    const int row_h_px = std::max(16, dip_to_px(kChapterRowHeightDip, dpi_scale_));
-    const int pad_px = dip_to_px(4.0f, dpi_scale_);
-    const std::int64_t total_h_px =
-        static_cast<std::int64_t>(parsed_doc_.headings.size()) *
-            static_cast<std::int64_t>(row_h_px) +
-        static_cast<std::int64_t>(pad_px) * 2;
-    const std::int64_t max_scroll_px =
-        std::max<std::int64_t>(0, total_h_px - static_cast<std::int64_t>(list_h_px));
+    const int max_scroll_px = std::max(0, chapters_total_height_px_ - list_h_px);
     return static_cast<float>(max_scroll_px) / dpi_scale_;
 }
 
-void NotePaneView::clamp_scrolls() noexcept {
+void NotePaneView::clamp_view_scroll() noexcept {
     if (!std::isfinite(view_scroll_y_dip_) || view_scroll_y_dip_ < 0.0f) {
         view_scroll_y_dip_ = 0.0f;
     } else {
         view_scroll_y_dip_ = std::min(view_scroll_y_dip_, max_view_scroll_dip());
     }
+}
 
+void NotePaneView::clamp_chapters_scroll() noexcept {
     if (!std::isfinite(chapters_scroll_y_dip_) || chapters_scroll_y_dip_ < 0.0f) {
         chapters_scroll_y_dip_ = 0.0f;
     } else {
         chapters_scroll_y_dip_ = std::min(chapters_scroll_y_dip_, max_chapters_scroll_dip());
     }
+}
+
+void NotePaneView::clamp_scrolls() noexcept {
+    clamp_view_scroll();
+    clamp_chapters_scroll();
 }
 
 void NotePaneView::draw_button(HDC dc,
@@ -931,42 +1079,43 @@ void NotePaneView::paint_chapters(HDC dc) const noexcept {
                             chapters_list_px_.right, chapters_list_px_.bottom);
 
         ::SelectObject(dc, font_ui_.get());
-        if (parsed_doc_.headings.empty()) {
+        if (chapter_rows_.empty()) {
             ::SetTextColor(dc, theme_->palette.text_muted);
             RECT empty_rc = chapters_list_px_;
             ::InflateRect(&empty_rc, -dip_to_px(8.0f, dpi_scale_), -dip_to_px(8.0f, dpi_scale_));
             ::DrawTextW(dc, L"(No headings)", 13, &empty_rc,
                         DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
         } else {
-            const int row_h = std::max(16, dip_to_px(kChapterRowHeightDip, dpi_scale_));
             const int scroll_px = dip_to_px(chapters_scroll_y_dip_, dpi_scale_);
-            const int base_y = chapters_list_px_.top + dip_to_px(4.0f, dpi_scale_) - scroll_px;
+            const int row_pad_y = std::max(2, dip_to_px(3.0f, dpi_scale_));
+            const int list_h_px = static_cast<int>(chapters_list_px_.bottom - chapters_list_px_.top);
             ::SetTextColor(dc, theme_->palette.text_primary);
 
-            for (std::size_t i = 0; i < parsed_doc_.headings.size(); ++i) {
-                const int ry = base_y + static_cast<int>(i) * row_h;
-                if (ry + row_h < chapters_list_px_.top) {
-                    continue;
-                }
-                if (ry > chapters_list_px_.bottom) {
+            const auto first_vis = std::lower_bound(
+                chapter_rows_.begin(), chapter_rows_.end(), scroll_px,
+                [](const ChapterRowLayout& row, int s_px) noexcept {
+                    return (row.top_px + row.height_px) <= s_px;
+                });
+
+            for (auto it = first_vis; it != chapter_rows_.end(); ++it) {
+                const ChapterRowLayout& row = *it;
+                const int rel_top = row.top_px - scroll_px;
+                if (rel_top >= list_h_px) {
                     break;
                 }
-                const auto& h = parsed_doc_.headings[i];
-                const int level = std::clamp<int>(static_cast<int>(h.level), 1, 6);
-                const int indent = dip_to_px(6.0f + static_cast<float>(level - 1) * 10.0f, dpi_scale_);
-                RECT item_rc{chapters_list_px_.left + indent, ry,
-                             chapters_list_px_.right - dip_to_px(6.0f, dpi_scale_), ry + row_h};
-                if (item_rc.right <= item_rc.left) {
+                const int ry = chapters_list_px_.top + rel_top;
+                RECT item_rc{
+                    chapters_list_px_.left + row.text_left_px,
+                    ry + row_pad_y,
+                    chapters_list_px_.left + row.text_right_px,
+                    ry + row.height_px - row_pad_y,
+                };
+                if (item_rc.right <= item_rc.left || item_rc.bottom <= item_rc.top ||
+                    row.wide_label.empty()) {
                     continue;
                 }
-                std::wstring label;
-                if (auto conv = platform::utf8_to_wide(h.plain_text); conv.has_value()) {
-                    label = std::move(*conv);
-                } else {
-                    label = L"\uFFFD";
-                }
-                ::DrawTextW(dc, label.c_str(), static_cast<int>(label.size()), &item_rc,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                ::DrawTextW(dc, row.wide_label.c_str(), static_cast<int>(row.wide_label.size()),
+                            &item_rc, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
             }
         }
         ::RestoreDC(dc, saved);
@@ -1015,8 +1164,9 @@ HRESULT NotePaneView::paint(HDC back_dc, ID2D1DCRenderTarget* dc_rt, const core:
     if (show_chapters_panel_) {
         if (rec != nullptr) {
             ensure_parsed_up_to_date(store);
-            clamp_scrolls();
         }
+        ensure_chapters_layout_up_to_date();
+        clamp_scrolls();
         paint_chapters(back_dc);
     }
 
@@ -1066,20 +1216,26 @@ NotePaneView::PaneButton NotePaneView::hit_pane_button(int x_px, int y_px) const
 }
 
 int NotePaneView::hit_chapter_index(int x_px, int y_px) const noexcept {
-    if (!show_chapters_panel_ || !pt_in_rect(chapters_list_px_, x_px, y_px)) {
+    if (!show_chapters_panel_ || !chapters_layout_valid_ ||
+        !pt_in_rect(chapters_list_px_, x_px, y_px) || chapter_rows_.empty()) {
         return -1;
     }
-    const int row_h = std::max(16, dip_to_px(kChapterRowHeightDip, dpi_scale_));
     const int scroll_px = dip_to_px(chapters_scroll_y_dip_, dpi_scale_);
-    const int rel_y = y_px - (chapters_list_px_.top + dip_to_px(4.0f, dpi_scale_)) + scroll_px;
-    if (rel_y < 0) {
+    const int doc_y = (y_px - static_cast<int>(chapters_list_px_.top)) + scroll_px;
+    if (doc_y < 0) {
         return -1;
     }
-    const std::size_t idx = static_cast<std::size_t>(rel_y / row_h);
-    if (idx >= parsed_doc_.headings.size()) {
+    const auto it = std::upper_bound(
+        chapter_rows_.begin(), chapter_rows_.end(), doc_y,
+        [](int y, const ChapterRowLayout& row) noexcept { return y < row.top_px; });
+    if (it == chapter_rows_.begin()) {
         return -1;
     }
-    return static_cast<int>(idx);
+    const ChapterRowLayout& candidate = *std::prev(it);
+    if (doc_y >= candidate.top_px && doc_y < candidate.top_px + candidate.height_px) {
+        return static_cast<int>(candidate.heading_index);
+    }
+    return -1;
 }
 
 bool NotePaneView::handle_lbutton_down(const core::NoteStore& store, int x_px, int y_px) {
@@ -1109,10 +1265,17 @@ bool NotePaneView::handle_lbutton_down(const core::NoteStore& store, int x_px, i
     }
 
     // Chapters Panel heading jump.
-    const int chapter_idx = hit_chapter_index(x_px, y_px);
-    if (chapter_idx >= 0) {
-        (void)jump_to_heading(store, static_cast<std::size_t>(chapter_idx));
-        return true;
+    if (show_chapters_panel_ && pt_in_rect(chapters_list_px_, x_px, y_px)) {
+        if (!chapters_layout_valid_) {
+            ensure_parsed_up_to_date(store);
+            ensure_chapters_layout_up_to_date();
+            clamp_scrolls();
+        }
+        const int chapter_idx = hit_chapter_index(x_px, y_px);
+        if (chapter_idx >= 0) {
+            (void)jump_to_heading(store, static_cast<std::size_t>(chapter_idx));
+            return true;
+        }
     }
 
     // View Mode code copy / checkbox / hyperlink clicks.
@@ -1246,7 +1409,7 @@ void NotePaneView::handle_capture_changed() noexcept {
     dragging_thumb_ = false;
 }
 
-bool NotePaneView::handle_mouse_wheel(const core::NoteStore& /*store*/,
+bool NotePaneView::handle_mouse_wheel(const core::NoteStore& store,
                                       int x_px,
                                       int y_px,
                                       int wheel_delta) {
@@ -1257,6 +1420,11 @@ bool NotePaneView::handle_mouse_wheel(const core::NoteStore& /*store*/,
     const float delta_dip = -notches * kWheelScrollStepDip;
 
     if (show_chapters_panel_ && pt_in_rect(chapters_panel_px_, x_px, y_px)) {
+        if (!chapters_layout_valid_) {
+            ensure_parsed_up_to_date(store);
+            ensure_chapters_layout_up_to_date();
+            clamp_scrolls();
+        }
         scroll_chapters_by(delta_dip);
         return true;
     }

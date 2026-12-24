@@ -884,11 +884,11 @@ TEST(Slice32_Stateful, FontLoaderLifecycleTransitions_RebindInlineCodeCollection
     CHECK(l1_inline_col.get() == col1.get());
     CHECK(l1_fenced_col.get() == col1.get());
     CHECK(query_family_name(l1.blocks[0].text_layout.get(), 0u) == L"IBM Plex Sans");
-    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 0u) == 16.0f);
+    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 0u) == 12.0f);
     CHECK(query_family_name(l1.blocks[0].text_layout.get(), 6u) == L"IBM Plex Mono");
-    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 6u) == 14.0f);
+    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 6u) == 11.0f);
     CHECK(query_family_name(l1.blocks[1].text_layout.get(), 0u) == L"IBM Plex Mono");
-    CHECK(query_font_size(l1.blocks[1].text_layout.get(), 0u) == 16.0f);
+    CHECK(query_font_size(l1.blocks[1].text_layout.get(), 0u) == 12.0f);
 
     // Step 2: Raise base body font scale to 22.0f; l1 remains immutable at 16.0f (inline 14.0f -> 19.25f).
     fonts.set_base_body_font_dip(22.0f);
@@ -902,9 +902,9 @@ TEST(Slice32_Stateful, FontLoaderLifecycleTransitions_RebindInlineCodeCollection
     CHECK(query_font_size(l2.blocks[0].text_layout.get(), 6u) == 19.25f);
     CHECK(query_font_size(l2.blocks[1].text_layout.get(), 0u) == 22.0f);
     CHECK(l2.content_height_dip > l1.content_height_dip);
-    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 0u) == 16.0f);
-    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 6u) == 14.0f);
-    CHECK(query_font_size(l1.blocks[1].text_layout.get(), 0u) == 16.0f);
+    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 0u) == 12.0f);
+    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 6u) == 11.0f);
+    CHECK(query_font_size(l1.blocks[1].text_layout.get(), 0u) == 12.0f);
 
     // Step 3: Unload fonts; new layouts fall back to Segoe UI / Consolas @ 22.0f (inline 19.25f), while cached l1 still renders.
     fonts.unload();

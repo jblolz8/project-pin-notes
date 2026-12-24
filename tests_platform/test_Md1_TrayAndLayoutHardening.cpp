@@ -212,6 +212,9 @@ TrayMenuAction expected_tray_action(UINT id) noexcept {
         case TrayController::kMenuCmdLayerDesktop:
             return TrayMenuAction::SetLayerDesktopPinned;
         default:
+            if (TrayController::font_size_from_command_id(id).has_value()) {
+                return TrayMenuAction::SetViewerFontSize;
+            }
             return TrayMenuAction::None;
     }
 }
@@ -267,7 +270,7 @@ TEST(Md1_TrayHardening, InvalidLayerModeCommandIdBoundariesAnd500CycleUserObject
     for (const LayerMode invalid_mode : kInvalidModes) {
         UniqueHMenu menu = TrayController::build_context_menu(false, invalid_mode);
         REQUIRE(static_cast<bool>(menu));
-        CHECK_EQ(::GetMenuItemCount(menu.get()), 5);
+        CHECK_EQ(::GetMenuItemCount(menu.get()), 6);
 
         const MenuItemInfoSnapshot item1 = inspect_menu_item(menu.get(), 1);
         REQUIRE(item1.ok);
@@ -316,7 +319,7 @@ TEST(Md1_TrayHardening, InvalidLayerModeCommandIdBoundariesAnd500CycleUserObject
 
         UniqueHMenu menu = TrayController::build_context_menu(startup_checked, mode);
         REQUIRE(static_cast<bool>(menu));
-        CHECK_EQ(::GetMenuItemCount(menu.get()), 5);
+        CHECK_EQ(::GetMenuItemCount(menu.get()), 6);
 
         const MenuItemInfoSnapshot item1 = inspect_menu_item(menu.get(), 1);
         REQUIRE(item1.ok);

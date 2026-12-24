@@ -318,7 +318,7 @@ TEST(Slice32_MarkdownRenderer, PlainTextIgnoresMarkdownDocumentAndUsesMonospace1
     FLOAT font_size = 0.0f;
     DWRITE_TEXT_RANGE text_range{};
     REQUIRE(SUCCEEDED(layout.blocks[0].text_layout->GetFontSize(0, &font_size, &text_range)));
-    CHECK(font_size >= 16.0f);
+    CHECK(font_size >= 12.0f);
 
     // Verify monospace family name on the PlainText layout.
     UINT32 family_len = 0;
@@ -554,10 +554,10 @@ TEST(Slice32_OffscreenRender, RendersMarkdownAndPlainTextTo32bppDibWithoutVisibl
         const auto& cb_checked = layout.checkbox_targets[1].rect;
         auto count_interior_marks = [&](const RectDip& box) -> std::size_t {
             std::size_t count = 0;
-            const int x0 = std::max(0, static_cast<int>(std::floor(box.x)) + 2);
-            const int y0 = std::max(0, static_cast<int>(std::floor(box.y)) + 2);
-            const int x1 = std::min(kWidth, static_cast<int>(std::ceil(box.x + box.width)) - 2);
-            const int y1 = std::min(kHeight, static_cast<int>(std::ceil(box.y + box.height)) - 2);
+            const int x0 = std::max(0, static_cast<int>(std::ceil(box.x + 2.0f)));
+            const int y0 = std::max(0, static_cast<int>(std::ceil(box.y + 2.0f)));
+            const int x1 = std::min(kWidth, static_cast<int>(std::floor(box.x + box.width - 2.0f)));
+            const int y1 = std::min(kHeight, static_cast<int>(std::floor(box.y + box.height - 2.0f)));
             for (int y = y0; y < y1; ++y) {
                 for (int x = x0; x < x1; ++x) {
                     const auto p = canvas.pixel_at(x, y);

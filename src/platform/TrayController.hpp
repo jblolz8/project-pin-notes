@@ -11,6 +11,7 @@
 #endif
 #include <windows.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -25,6 +26,7 @@ enum class TrayMenuAction {
     SetLayerNormal,
     SetLayerAlwaysOnTop,
     SetLayerDesktopPinned,
+    SetViewerFontSize,
     ToggleRunOnStartup,
     Quit,
 };
@@ -45,6 +47,7 @@ public:
     static constexpr UINT kMenuCmdLayerNormal = 1004;
     static constexpr UINT kMenuCmdLayerTop = 1005;
     static constexpr UINT kMenuCmdLayerDesktop = 1006;
+    static constexpr UINT kMenuCmdFontSizeBase = 1010;  // 1010..1015 for {12, 13, 14, 16, 18, 20}
 
     TrayController() noexcept = default;
     ~TrayController() noexcept;
@@ -67,12 +70,15 @@ public:
     // Re-adds the tray icon after Windows Explorer restarts (TaskbarCreated).
     bool on_taskbar_created();
 
-    // Displays the Tray context menu (Open, Window Mode submenu, Run on Startup, Quit) using the
-    // Win32 dismissal idiom. Safe on null/invalid HWND (returns TrayMenuAction::None).
+    // Displays the Tray context menu (Open, Window Mode submenu, View > Font Size submenu,
+    // Run on Startup, Quit) using the Win32 dismissal idiom.
+    // Safe on null/invalid HWND (returns TrayMenuAction::None).
     TrayMenuAction show_context_menu(
         HWND hwnd,
         bool run_on_startup_checked,
-        core::LayerMode current_layer = core::LayerMode::Normal) const;
+        core::LayerMode current_layer = core::LayerMode::Normal,
+        int current_font_size_dip = core::kDefaultViewerFontSizeDip,
+        int* out_font_size_dip = nullptr) const;
 
     bool is_active() const noexcept;
     UINT callback_message() const noexcept;
@@ -80,13 +86,22 @@ public:
     // Classifies the LPARAM mouse/context notification delivered to the tray callback message.
     static TrayCallbackResult classify_tray_callback(LPARAM lparam) noexcept;
 
-    // Builds the popup context menu (Open, Window Mode submenu, Run on Startup, separator, Quit).
+    // Builds the shared Font Size radio-checked submenu (12px..20px) starting at base_cmd_id.
+    static UniqueHMenu build_font_size_submenu(UINT base_cmd_id, int current_font_size_dip);
+
+    // Builds the popup context menu (Open, Window Mode, View > Font Size, Run on Startup, Quit).
     static UniqueHMenu build_context_menu(
         bool run_on_startup_checked,
-        core::LayerMode current_layer = core::LayerMode::Normal);
+        core::LayerMode current_layer = core::LayerMode::Normal,
+        int current_font_size_dip = core::kDefaultViewerFontSizeDip);
 
     // Maps a TrackPopupMenuEx command ID back to TrayMenuAction.
     static TrayMenuAction action_from_command_id(UINT cmd_id) noexcept;
+
+    // Maps a command ID within [base_cmd_id, base_cmd_id + presets.size()) to its DIP preset.
+    static std::optional<int> font_size_from_command_id(
+        UINT cmd_id,
+        UINT base_cmd_id = kMenuCmdFontSizeBase) noexcept;
 
 private:
     bool add_icon();

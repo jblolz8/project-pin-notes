@@ -118,11 +118,11 @@ TEST(Slice33_NoteEditorHost, CreationDpiBoundsVisibilityAndRaiiDestruction) {
         editor.set_visible(false);
         CHECK(!editor.is_visible());
 
-        // Font height >= 16px at 1.0x DPI, scales up cleanly at 1.5x DPI with zero false edits.
+        // Font height >= 12px at 1.0x DPI, scales up cleanly at 1.5x DPI with zero false edits.
         REQUIRE(editor.font_handle() != nullptr);
         LOGFONTW lf100{};
         REQUIRE(::GetObjectW(editor.font_handle(), sizeof(lf100), &lf100) == sizeof(lf100));
-        CHECK(std::abs(lf100.lfHeight) >= 16);
+        CHECK(std::abs(lf100.lfHeight) >= 12);
 
         // Load a note, make an edit, then scale DPI -> must NOT fire false on_user_edit or clear undo.
         const NoteRecord rec = make_note(1, "hello", LineEnding::Crlf, 1);
@@ -142,7 +142,7 @@ TEST(Slice33_NoteEditorHost, CreationDpiBoundsVisibilityAndRaiiDestruction) {
 
         LOGFONTW lf150{};
         REQUIRE(::GetObjectW(editor.font_handle(), sizeof(lf150), &lf150) == sizeof(lf150));
-        CHECK(std::abs(lf150.lfHeight) >= 24);  // 16 * 1.5 = 24px
+        CHECK(std::abs(lf150.lfHeight) >= 18);  // 12 * 1.5 = 18px
 
         // Verify Win98 text_primary foreground color and surface background color are applied.
         CHARFORMAT2W cf{};

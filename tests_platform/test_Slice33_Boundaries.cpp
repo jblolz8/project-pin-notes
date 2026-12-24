@@ -234,7 +234,7 @@ TEST(Slice33_Boundaries, DpiThemeInvalidFloatsDegenerateBoundsAndInvalidNoteGuar
         REQUIRE(editor.font_handle() != nullptr);
         LOGFONTW lf{};
         REQUIRE(::GetObjectW(editor.font_handle(), sizeof(lf), &lf) == sizeof(lf));
-        CHECK(std::abs(lf.lfHeight) >= 16);
+        CHECK(std::abs(lf.lfHeight) >= 12);
     }
 
     // Load note 5 at rev 2 and make one edit -> edit_calls == 1, loaded_revision == 3, undo ready.
@@ -252,12 +252,12 @@ TEST(Slice33_Boundaries, DpiThemeInvalidFloatsDegenerateBoundsAndInvalidNoteGuar
         REQUIRE(editor.font_handle() != nullptr);
         LOGFONTW lf{};
         REQUIRE(::GetObjectW(editor.font_handle(), sizeof(lf), &lf) == sizeof(lf));
-        CHECK(std::abs(lf.lfHeight) >= 16);
+        CHECK(std::abs(lf.lfHeight) >= 12);
         CHECK_EQ(edit_calls, std::size_t{1});
         CHECK(editor.can_undo());
     }
 
-    // Invalid/sub-floor base_body_dip passed via set_theme() clamps to >= 16px cleanly.
+    // Invalid/sub-floor base_body_dip passed via set_theme() clamps to >= 12px cleanly.
     constexpr std::array<float, 5> kBadFontDips = {
         0.0f,
         8.0f,
@@ -272,7 +272,7 @@ TEST(Slice33_Boundaries, DpiThemeInvalidFloatsDegenerateBoundsAndInvalidNoteGuar
         REQUIRE(editor.font_handle() != nullptr);
         LOGFONTW lf{};
         REQUIRE(::GetObjectW(editor.font_handle(), sizeof(lf), &lf) == sizeof(lf));
-        CHECK(std::abs(lf.lfHeight) >= 16);
+        CHECK(std::abs(lf.lfHeight) >= 12);
         CHECK_EQ(edit_calls, std::size_t{1});
         CHECK(editor.can_undo());
     }

@@ -113,6 +113,11 @@ public:
     void set_watcher_status_override(std::optional<platform::FileWatcherStatus> status_override);
     void set_dialog_hooks(MainWindowDialogHooks hooks);
 
+    // Refreshes viewer & editor typography in place without showing a hidden Tray-Resident window.
+    void refresh_viewer_typography() noexcept;
+    // Builds the MainWindow View -> Font Size popup menu (shared with TrayController submenu).
+    platform::UniqueHMenu build_view_menu() const;
+
     core::MainWindowState capture_window_state() const noexcept;
 
     HWND hwnd() const noexcept { return hwnd_; }
@@ -130,6 +135,8 @@ public:
         return filtered_note_ids_;
     }
     const RECT& left_list_rect_px() const noexcept { return left_list_px_; }
+    const RECT& file_button_rect_px() const noexcept { return btn_file_px_; }
+    const RECT& view_button_rect_px() const noexcept { return btn_view_px_; }
     const RECT& new_temp_button_rect_px() const noexcept { return btn_new_temp_px_; }
     int left_panel_width_dip() const noexcept { return left_panel_width_dip_; }
     int chapters_panel_width_dip() const noexcept { return chapters_panel_width_dip_; }
@@ -216,6 +223,7 @@ private:
     void focus_active_note() noexcept;
 
     void show_file_menu();
+    void show_view_menu();
     void show_note_context_menu(core::NoteId note_id, bool is_temp, int screen_x, int screen_y);
     void launch_inline_edit(core::NoteId note_id,
                             std::wstring_view initial_text,
@@ -263,6 +271,7 @@ private:
     bool tracking_mouse_leave_ = false;
     int pressed_title_button_ = -1;
     bool pressed_file_btn_ = false;
+    bool pressed_view_btn_ = false;
     bool pressed_new_btn_ = false;
     SplitterDragKind dragging_splitter_ = SplitterDragKind::None;
     int splitter_drag_start_x_px_ = 0;
@@ -293,6 +302,7 @@ private:
     RECT left_panel_px_{};
     RECT left_header_px_{};
     RECT btn_file_px_{};
+    RECT btn_view_px_{};
     RECT search_well_px_{};
     RECT left_list_px_{};
     RECT temp_hdr_px_{};

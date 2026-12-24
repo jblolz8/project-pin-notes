@@ -227,8 +227,8 @@ TEST(Slice31_FontLoader, NumericFloorClampsCollectionBindingLocaleSanitizationAn
         0.0f,
         -0.0f,
         -16.0f,
-        12.0f,
-        15.999f,
+        8.0f,
+        11.999f,
         std::numeric_limits<float>::quiet_NaN(),
         std::numeric_limits<float>::infinity(),
         -std::numeric_limits<float>::infinity(),
@@ -484,7 +484,7 @@ TEST(Slice31_FontLoader, OccupiedMoveAssignTransitionChainAndGdiRoundTripZeroLea
 
     CHECK_EQ(a.loaded_font_count(), static_cast<std::size_t>(5));
     CHECK(a.dwrite_collection() != nullptr);
-    CHECK_EQ(a.base_body_font_dip(), 16.0f);
+    CHECK_EQ(a.base_body_font_dip(), 12.0f);
     CHECK(has_gdi_family(dc.get(), L"IBM Plex Sans"));
 
     // Transition to mono-only bundle while preserving base body DIP

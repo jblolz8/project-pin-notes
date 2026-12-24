@@ -271,6 +271,15 @@ void PopOutWindow::set_dialog_hooks(PopOutDialogHooks hooks) {
     dialog_hooks_ = std::move(hooks);
 }
 
+void PopOutWindow::refresh_viewer_typography() noexcept {
+    info_tip_.hide();
+    note_pane_.refresh_typography();
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+        recompute_layout(true);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
 core::PopOutWindowState PopOutWindow::capture_window_state() const noexcept {
     core::PopOutWindowState st{};
     st.note_id = note_id_;
@@ -747,7 +756,7 @@ bool PopOutWindow::translate_shortcut_message(const MSG& msg) {
     }
     const bool is_repeat = (static_cast<std::uintptr_t>(msg.lParam) & (std::uintptr_t{1} << 30)) != 0;
     if (is_repeat) {
-        return false;
+        return classify_viewer_zoom_shortcut(msg.wParam, ctrl, shift) != ViewerZoomAction::None;
     }
     return handle_shortcut(msg.wParam, ctrl, shift);
 }
@@ -756,6 +765,18 @@ bool PopOutWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
     DispatchGuard guard(*this);
     if (!ctrl || hwnd_ == nullptr) {
         return false;
+    }
+    if (const ViewerZoomAction zoom = classify_viewer_zoom_shortcut(vk, ctrl, shift);
+        zoom != ViewerZoomAction::None) {
+        info_tip_.hide();
+        if (zoom == ViewerZoomAction::StepUp) {
+            (void)coordinator_.step_viewer_font_size(+1);
+        } else if (zoom == ViewerZoomAction::StepDown) {
+            (void)coordinator_.step_viewer_font_size(-1);
+        } else {
+            (void)coordinator_.set_viewer_font_size_dip(core::kDefaultViewerFontSizeDip);
+        }
+        return true;
     }
     if (!shift) {
         switch (vk) {

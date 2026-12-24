@@ -42,7 +42,6 @@ constexpr std::uint32_t kMaxVisualQuoteDepth = 8u;
 constexpr float kListIndentPerLevel = 22.0f;
 constexpr float kListMarkerMinWidth = 24.0f;
 constexpr float kListMarkerTextGap = 6.0f;
-constexpr float kCheckboxSizeDip = 14.0f;
 
 constexpr float kCodeWellPadX = 10.0f;
 constexpr float kCodeWellPadY = 8.0f;
@@ -54,7 +53,8 @@ constexpr float kCodeCopyBtnMarginYDip = 2.0f;
 constexpr float kCodeHeaderFontDip = 11.0f;
 constexpr float kCodeCopyBtnFontDip = 10.5f;
 constexpr float kInlineCodePadY = 1.5f;
-constexpr float kMinInlineCodeFontDip = 12.0f;
+constexpr float kMinInlineCodeFontDip = 10.5f;
+constexpr float kMaxRenderFontDip = 512.0f;
 constexpr float kHrHeightDip = 12.0f;
 
 constexpr std::size_t kMaxHyperlinkLength = 32767u;
@@ -454,15 +454,31 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
         return layout;
     }
 
+    const float safe_theme_base = sanitize_font_dip(theme_->typography.base_body_dip);
+    const float loader_body_dip = font_loader_->base_body_font_dip();
     const float base_body_dip =
-        std::max({kMinBaseBodyFontDip, theme_->typography.base_body_dip,
-                  font_loader_->base_body_font_dip()});
-    const float code_dip =
-        std::max({kMinBaseBodyFontDip, theme_->typography.code_dip,
-                  font_loader_->base_body_font_dip()});
-    const float inline_code_base_dip =
-        std::max({kMinInlineCodeFontDip, theme_->typography.inline_code_dip,
-                  base_body_dip * 0.875f});
+        std::min(kMaxRenderFontDip, resolve_effective_font_dip(safe_theme_base, loader_body_dip));
+    const float code_dip = std::min(
+        kMaxRenderFontDip, resolve_effective_font_dip(theme_->typography.code_dip, loader_body_dip));
+    const float safe_theme_inline =
+        sanitize_font_dip(theme_->typography.inline_code_dip, kMinInlineCodeFontDip);
+    const float scaled_inline_base = base_body_dip * 0.875f;
+    const float inline_code_base_dip = std::min(
+        kMaxRenderFontDip,
+        std::max({kMinInlineCodeFontDip, safe_theme_inline,
+                  std::isfinite(scaled_inline_base) ? scaled_inline_base : kMinInlineCodeFontDip}));
+    const float heading_scale = base_body_dip / safe_theme_base;
+    auto scaled_heading_dip = [&](int level) noexcept -> float {
+        const int clamped = std::clamp<int>(level, 1, 6);
+        const float raw_h = theme_->typography.heading_dip(clamped);
+        const float safe_h = (std::isfinite(raw_h) && raw_h > 0.0f) ? raw_h : base_body_dip;
+        const float scaled = std::round(safe_h * heading_scale);
+        if (!std::isfinite(scaled)) {
+            return base_body_dip;
+        }
+        return std::clamp(scaled, base_body_dip, kMaxRenderFontDip * 2.0f);
+    };
+    const float checkbox_size_dip = std::max(12.0f, std::round(base_body_dip * 0.9f));
     const float content_width =
         std::max(kMinTextColumnWidthDip, layout.viewport_width_dip - 2.0f * kPagePaddingX);
 
@@ -556,7 +572,7 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
         const int clamped = std::clamp<int>(level, 1, 6);
         auto& slot = heading_fmts[static_cast<std::size_t>(clamped - 1)];
         if (!slot) {
-            const float h_size = std::max(base_body_dip, theme_->typography.heading_dip(clamped));
+            const float h_size = scaled_heading_dip(clamped);
             slot = font_loader_->create_text_format(
                 dwrite_factory_, false, h_size, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL);
             if (slot) {
@@ -730,7 +746,10 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
             const float pad_x =
                 std::min(kCodeWellPadX, std::max(0.0f, (avail_width - 1.0f) * 0.5f));
             const float inner_width = std::max(1.0f, avail_width - 2.0f * pad_x);
-            const float min_line_h = code_dip * 1.3f;
+            const float raw_min_line_h = code_dip * 1.3f;
+            const float min_line_h =
+                (std::isfinite(raw_min_line_h) && raw_min_line_h > 0.0f) ? raw_min_line_h
+                                                                         : code_dip;
             float text_h = min_line_h;
 
             if (!wide_code.empty() &&
@@ -811,8 +830,11 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
         if (src.kind == core::BlockKind::Heading) {
             const int lvl = std::clamp<int>(src.heading_level, 1, 6);
             base_fmt = ensure_heading_fmt(lvl);
-            const float h_size = std::max(base_body_dip, theme_->typography.heading_dip(lvl));
-            inline_code_size = std::max(inline_code_base_dip, h_size * 0.875f);
+            const float h_size = scaled_heading_dip(lvl);
+            const float raw_h_inline = h_size * 0.875f;
+            inline_code_size = std::isfinite(raw_h_inline)
+                                   ? std::max(inline_code_base_dip, raw_h_inline)
+                                   : inline_code_base_dip;
         }
 
         float text_x = block_x;
@@ -820,7 +842,10 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
         float marker_col_width = 0.0f;
 
         if (src.kind == core::BlockKind::ListItem) {
-            marker_col_width = kListMarkerMinWidth;
+            marker_col_width = src.is_task
+                                   ? std::max(kListMarkerMinWidth,
+                                              2.0f + checkbox_size_dip + kListMarkerTextGap)
+                                   : kListMarkerMinWidth;
             if (!src.is_task) {
                 const std::wstring marker_text =
                     src.list_ordered ? (std::to_wstring(src.list_number) + L".")
@@ -843,7 +868,7 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
             const float hard_cap = std::max(0.0f, avail_width - 1.0f);
             float max_marker_col = std::max(0.0f, avail_width - kMinTextColumnWidthDip);
             if (src.is_task) {
-                const float min_task_marker = 2.0f + kCheckboxSizeDip + 2.0f;
+                const float min_task_marker = 2.0f + checkbox_size_dip + 2.0f;
                 max_marker_col = std::min(std::max(max_marker_col, min_task_marker), hard_cap);
             } else {
                 const float min_non_task_marker = std::min(marker_col_width, avail_width * 0.5f);
@@ -866,10 +891,13 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
         out.marker_origin_y = text_y;
 
         const BuiltInlineText built = build_utf16_inline_text(src.inlines);
-        const float default_line_h =
+        const float raw_default_line_h =
             (src.kind == core::BlockKind::Heading)
-                ? std::max(base_body_dip, theme_->typography.heading_dip(src.heading_level)) * 1.25f
+                ? scaled_heading_dip(src.heading_level) * 1.25f
                 : base_body_dip * 1.3f;
+        const float default_line_h =
+            (std::isfinite(raw_default_line_h) && raw_default_line_h > 0.0f) ? raw_default_line_h
+                                                                             : base_body_dip;
         float text_h = default_line_h;
 
         if (!built.wide_text.empty()) {
@@ -954,11 +982,12 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
         if (src.kind == core::BlockKind::ListItem && src.is_task) {
             const float first_line_h =
                 measure_first_line_height(out.text_layout.get(), default_line_h);
-            const float cb_y = text_y + std::max(0.0f, (first_line_h - kCheckboxSizeDip) * 0.5f);
-            out.checkbox_rect = core::RectDip{block_x + 2.0f, cb_y, kCheckboxSizeDip, kCheckboxSizeDip};
+            const float cb_y = text_y + std::max(0.0f, (first_line_h - checkbox_size_dip) * 0.5f);
+            out.checkbox_rect =
+                core::RectDip{block_x + 2.0f, cb_y, checkbox_size_dip, checkbox_size_dip};
             layout.checkbox_targets.push_back(
                 CheckboxHitTarget{out.checkbox_rect, src.task_mark_offset, src.task_checked});
-            text_h = std::max(text_h, (cb_y + kCheckboxSizeDip) - text_y);
+            text_h = std::max(text_h, (cb_y + checkbox_size_dip) - text_y);
         }
 
         float extra_bottom = 0.0f;

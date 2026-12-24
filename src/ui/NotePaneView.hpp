@@ -26,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace pin_notes::ui {
 
@@ -50,6 +51,16 @@ struct NotePaneTooltipHit {
     int zone_id = -1;
     RECT anchor_client_rc{};
     std::wstring text;
+};
+
+struct ChapterRowLayout {
+    int top_px = 0;
+    int height_px = 0;
+    int text_left_px = 0;
+    int text_right_px = 0;
+    int heading_level = 1;
+    std::size_t heading_index = 0;
+    std::wstring wide_label;
 };
 
 // Shared flat, non-virtual note viewing/editing pane embedded in both MainWindow and PopOutWindow.
@@ -78,6 +89,7 @@ public:
 
     void set_callbacks(NotePaneCallbacks callbacks);
     void set_dpi_scale(float dpi_scale) noexcept;
+    void refresh_typography() noexcept;
     void set_watcher_warning(std::wstring warning_text);
     const std::wstring& watcher_warning() const noexcept;
     void set_left_panel_visible(bool visible) noexcept { left_panel_visible_ = visible; }
@@ -147,6 +159,10 @@ public:
     NoteEditorHost& editor_host() noexcept;
     const core::ParsedDocument& parsed_document() const noexcept;
     const ViewLayout& view_layout() const noexcept;
+    const std::vector<ChapterRowLayout>& chapter_row_layouts() const noexcept {
+        return chapter_rows_;
+    }
+    int chapters_total_height_px() const noexcept { return chapters_total_height_px_; }
     std::optional<std::size_t> copied_code_block_index() const noexcept {
         return copied_code_block_index_;
     }
@@ -173,11 +189,15 @@ private:
     void rebuild_gdi_resources(float dpi_scale) noexcept;
     void invalidate_layout_cache() noexcept;
     void clear_copy_feedback() noexcept;
+    float current_body_font_dip() const noexcept;
     void ensure_parsed_up_to_date(const core::NoteStore& store);
     void ensure_layout_up_to_date(const core::NoteStore& store);
+    void ensure_chapters_layout_up_to_date();
     void compute_scrollbar_geometry() noexcept;
     float max_view_scroll_dip() const noexcept;
     float max_chapters_scroll_dip() const noexcept;
+    void clamp_view_scroll() noexcept;
+    void clamp_chapters_scroll() noexcept;
     void clamp_scrolls() noexcept;
     PaneButton hit_pane_button(int x_px, int y_px) const noexcept;
     int hit_chapter_index(int x_px, int y_px) const noexcept;
@@ -215,8 +235,18 @@ private:
     float cache_full_content_height_dip_ = 0.0f;
     bool cache_full_content_height_known_ = false;
     float cache_viewport_width_dip_ = -1.0f;
+    float cache_body_font_dip_ = -1.0f;
     bool cache_has_scrollbar_ = false;
     bool layout_valid_ = false;
+
+    std::vector<ChapterRowLayout> chapter_rows_;
+    int chapters_total_height_px_ = 0;
+    core::NoteId chapters_cache_note_id_ = core::kInvalidNoteId;
+    std::uint64_t chapters_cache_revision_ = 0;
+    core::NoteFormat chapters_cache_format_ = core::NoteFormat::Markdown;
+    int chapters_cache_width_px_ = -1;
+    float chapters_cache_dpi_scale_ = -1.0f;
+    bool chapters_layout_valid_ = false;
 
     MarkdownRenderer renderer_{nullptr, nullptr, &default_win98_theme()};
     NoteEditorHost editor_host_{};

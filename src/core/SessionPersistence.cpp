@@ -410,6 +410,10 @@ std::string serialize_manifest(const SessionSnapshot& snapshot) {
         clamp_chapters_panel_width_dip(snapshot.main_window.chapters_panel_width_dip)));
     out.push_back('\n');
 
+    out.append("viewer.font_size_dip=");
+    out.append(std::to_string(normalize_viewer_font_size_dip(snapshot.viewer_font_size_dip)));
+    out.push_back('\n');
+
     std::vector<NoteId> temp_ids;
     temp_ids.reserve(snapshot.temp_notes.size());
     for (const auto& note : snapshot.temp_notes) {
@@ -570,6 +574,7 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
     bool seen_main_left_panel_collapsed = false;
     bool seen_main_left_panel_width = false;
     bool seen_main_chapters_panel_width = false;
+    bool seen_viewer_font_size = false;
     bool seen_temp_order = false;
     bool seen_opened_order = false;
     bool seen_popout_order = false;
@@ -760,6 +765,24 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
             }
             result.snapshot.main_window.chapters_panel_width_dip =
                 clamp_chapters_panel_width_dip(*parsed);
+            return;
+        }
+
+        if (key == "viewer.font_size_dip") {
+            if (seen_viewer_font_size) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": duplicate viewer.font_size_dip ignored");
+                return;
+            }
+            seen_viewer_font_size = true;
+            const auto parsed = parse_int_strict<int>(val);
+            if (!parsed.has_value() || *parsed <= 0) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": invalid viewer.font_size_dip \"" +
+                                          std::string(val) + "\"");
+                return;
+            }
+            result.snapshot.viewer_font_size_dip = normalize_viewer_font_size_dip(*parsed);
             return;
         }
 
