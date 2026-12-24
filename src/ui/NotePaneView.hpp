@@ -29,6 +29,10 @@
 
 namespace pin_notes::ui {
 
+// Copies UTF-8 text to the Windows clipboard as CF_UNICODETEXT (translating lone LF to CRLF)
+// using RAII OpenClipboard/GlobalAlloc guards.
+bool copy_utf8_to_clipboard(HWND owner, std::string_view utf8_text) noexcept;
+
 // Flat callback table emitted by NotePaneView so the shared pane performs zero direct disk I/O.
 struct NotePaneCallbacks {
     std::function<std::uint64_t(core::NoteId, std::string)> on_edit_body;
@@ -39,6 +43,7 @@ struct NotePaneCallbacks {
     std::function<void(std::string_view href)> on_open_hyperlink;
     std::function<void()> on_layout_changed;
     std::function<void()> on_toggle_left_panel;
+    std::function<bool(std::string_view utf8_text)> on_copy_code;
 };
 
 struct NotePaneTooltipHit {
@@ -52,6 +57,8 @@ struct NotePaneTooltipHit {
 // and ViewLayout, MarkdownRenderer, NoteEditorHost) and queries core::NoteStore fresh by NoteId.
 class NotePaneView {
 public:
+    static constexpr UINT_PTR kCodeCopyFeedbackTimerId = 4;
+
     NotePaneView() noexcept = default;
     ~NotePaneView() noexcept;
 
@@ -116,8 +123,9 @@ public:
     // into parent's 32bpp DIB back_dc_. Returns D2D EndDraw HRESULT (e.g. D2DERR_RECREATE_TARGET).
     HRESULT paint(HDC back_dc, ID2D1DCRenderTarget* dc_rt, const core::NoteStore& store);
 
-    // Win32 input/command handlers (coordinates are parent client physical pixels).
+    // Win32 input/command/timer handlers (coordinates are parent client physical pixels).
     bool handle_command(WPARAM wparam, LPARAM lparam);
+    bool handle_timer(UINT_PTR timer_id) noexcept;
     bool handle_lbutton_down(const core::NoteStore& store, int x_px, int y_px);
     bool handle_mouse_move(const core::NoteStore& store, int x_px, int y_px);
     bool handle_lbutton_up(const core::NoteStore& store, int x_px, int y_px);
@@ -139,6 +147,9 @@ public:
     NoteEditorHost& editor_host() noexcept;
     const core::ParsedDocument& parsed_document() const noexcept;
     const ViewLayout& view_layout() const noexcept;
+    std::optional<std::size_t> copied_code_block_index() const noexcept {
+        return copied_code_block_index_;
+    }
 
     const RECT& reload_button_rect_px() const noexcept { return btn_reload_px_; }
     const RECT& keep_button_rect_px() const noexcept { return btn_keep_px_; }
@@ -161,6 +172,7 @@ private:
 
     void rebuild_gdi_resources(float dpi_scale) noexcept;
     void invalidate_layout_cache() noexcept;
+    void clear_copy_feedback() noexcept;
     void ensure_parsed_up_to_date(const core::NoteStore& store);
     void ensure_layout_up_to_date(const core::NoteStore& store);
     void compute_scrollbar_geometry() noexcept;
@@ -244,6 +256,8 @@ private:
     bool dragging_thumb_ = false;
     int drag_start_y_px_ = 0;
     float drag_start_scroll_dip_ = 0.0f;
+    std::optional<std::size_t> copied_code_block_index_{};
+    bool copy_feedback_timer_armed_ = false;
 
     platform::UniqueGdiObject<HBRUSH> brush_chrome_{};
     platform::UniqueGdiObject<HBRUSH> brush_surface_{};

@@ -318,28 +318,32 @@ TEST(Slice32_Contracts, BuildLayout_AppliesExactUtf16StylesCombinedFlagsHeadings
         CHECK(strike != FALSE);
     }
 
-    // Pos 10: 'C' (Inline code)
+    // Pos 10..12: '\u00A0C\u00A0' (Inline code wrapped in bundled IBM Plex Sans NBSP padding at 14 DIP)
     {
-        CHECK(query_family_name(p_layout, 10u) == fonts.mono_family_name());
-        CHECK(query_font_size(p_layout, 10u) >= 16.0f);
+        CHECK(query_family_name(p_layout, 10u) == fonts.sans_family_name());
+        CHECK(query_family_name(p_layout, 11u) == fonts.mono_family_name());
+        CHECK(query_family_name(p_layout, 12u) == fonts.sans_family_name());
+        CHECK_EQ(query_font_size(p_layout, 10u), theme.typography.inline_code_dip);
+        CHECK_EQ(query_font_size(p_layout, 11u), theme.typography.inline_code_dip);
+        CHECK_EQ(query_font_size(p_layout, 12u), theme.typography.inline_code_dip);
         CHECK(!para->inline_code_rects.empty());
         for (const core::RectDip& r : para->inline_code_rects) {
             CHECK(!r.empty());
         }
     }
 
-    // Pos 11: ' ' (restored to sans)
-    CHECK(query_family_name(p_layout, 11u) == fonts.sans_family_name());
+    // Pos 13: ' ' (restored to sans)
+    CHECK(query_family_name(p_layout, 13u) == fonts.sans_family_name());
 
-    // Pos 12: 'L' (Link underline + recorded link range)
+    // Pos 14: 'L' (Link underline + recorded link range)
     {
         BOOL underline = FALSE;
-        CHECK(SUCCEEDED(p_layout->GetUnderline(12u, &underline, nullptr)));
+        CHECK(SUCCEEDED(p_layout->GetUnderline(14u, &underline, nullptr)));
         CHECK(underline != FALSE);
 
         bool found_link_range = false;
         for (const DWRITE_TEXT_RANGE& range : para->link_ranges) {
-            if (range.startPosition == 12u && range.length == 1u) {
+            if (range.startPosition == 14u && range.length == 1u) {
                 found_link_range = true;
                 break;
             }
@@ -347,12 +351,12 @@ TEST(Slice32_Contracts, BuildLayout_AppliesExactUtf16StylesCombinedFlagsHeadings
         CHECK(found_link_range);
     }
 
-    // Pos 14: 'BI' (combined Bold + Italic)
+    // Pos 16: 'BI' (combined Bold + Italic)
     {
         DWRITE_FONT_WEIGHT w = DWRITE_FONT_WEIGHT_NORMAL;
         DWRITE_FONT_STYLE s = DWRITE_FONT_STYLE_NORMAL;
-        CHECK(SUCCEEDED(p_layout->GetFontWeight(14u, &w, nullptr)));
-        CHECK(SUCCEEDED(p_layout->GetFontStyle(14u, &s, nullptr)));
+        CHECK(SUCCEEDED(p_layout->GetFontWeight(16u, &w, nullptr)));
+        CHECK(SUCCEEDED(p_layout->GetFontStyle(16u, &s, nullptr)));
         CHECK_EQ(w, DWRITE_FONT_WEIGHT_BOLD);
         CHECK_EQ(s, DWRITE_FONT_STYLE_ITALIC);
     }
@@ -400,8 +404,9 @@ TEST(Slice32_Contracts, CustomThemePaletteTypographyFloorAndSystemOnlyFontLoader
 
         CHECK(query_family_name(sys_layout.blocks[0].text_layout.get(), 0u) == L"Segoe UI");
         CHECK(query_font_size(sys_layout.blocks[0].text_layout.get(), 0u) >= 16.0f);
-        CHECK(query_family_name(sys_layout.blocks[0].text_layout.get(), 5u) == L"Consolas");
-        CHECK(query_font_size(sys_layout.blocks[0].text_layout.get(), 5u) >= 16.0f);
+        CHECK(query_family_name(sys_layout.blocks[0].text_layout.get(), 6u) == L"Consolas");
+        CHECK_EQ(query_font_size(sys_layout.blocks[0].text_layout.get(), 6u),
+                 ui::default_win98_theme().typography.inline_code_dip);
         CHECK(query_family_name(sys_layout.blocks[1].text_layout.get(), 0u) == L"Consolas");
         CHECK(query_font_size(sys_layout.blocks[1].text_layout.get(), 0u) >= 16.0f);
 
@@ -425,11 +430,13 @@ TEST(Slice32_Contracts, CustomThemePaletteTypographyFloorAndSystemOnlyFontLoader
     ui::Theme custom = ui::default_win98_theme();
     custom.typography.base_body_dip = 10.0f;
     custom.typography.code_dip = 12.0f;
-    custom.typography.heading_dips = {28.0f, 24.0f, 20.0f, 18.0f, 17.0f, 10.0f};
+    custom.typography.inline_code_dip = 10.0f;
+    custom.typography.heading_dips = {24.0f, 20.0f, 18.0f, 17.0f, 16.0f, 10.0f};
     custom.palette.surface = RGB(248, 240, 224);
     custom.palette.code_well_bg = RGB(220, 235, 250);
     custom.palette.hyperlink = RGB(0, 140, 0);
     custom.palette.checkbox_check = RGB(210, 0, 0);
+    custom.palette.text_checked = RGB(210, 0, 0);
 
     ui::MarkdownRenderer custom_renderer(dwrite.get(), &fonts, &custom);
 
@@ -470,8 +477,7 @@ TEST(Slice32_Contracts, CustomThemePaletteTypographyFloorAndSystemOnlyFontLoader
               ui::kMinBaseBodyFontDip);
         CHECK(query_font_size(layout_16.blocks[1].text_layout.get(), 0u) >=
               ui::kMinBaseBodyFontDip);
-        CHECK(query_font_size(layout_16.blocks[1].text_layout.get(), 5u) >=
-              ui::kMinBaseBodyFontDip);
+        CHECK(query_font_size(layout_16.blocks[1].text_layout.get(), 5u) >= 14.0f);
         CHECK(query_font_size(layout_16.blocks[3].text_layout.get(), 0u) >=
               ui::kMinBaseBodyFontDip);
         CHECK(query_font_size(plain_16.blocks[0].text_layout.get(), 0u) >=
@@ -498,7 +504,7 @@ TEST(Slice32_Contracts, CustomThemePaletteTypographyFloorAndSystemOnlyFontLoader
 
     CHECK_EQ(query_font_size(layout_24.blocks[0].text_layout.get(), 0u), 24.0f);
     CHECK_EQ(query_font_size(layout_24.blocks[1].text_layout.get(), 0u), 24.0f);
-    CHECK_EQ(query_font_size(layout_24.blocks[1].text_layout.get(), 5u), 24.0f);
+    CHECK_EQ(query_font_size(layout_24.blocks[1].text_layout.get(), 5u), 24.0f * 0.875f);
     CHECK_EQ(query_font_size(layout_24.blocks[3].text_layout.get(), 0u), 24.0f);
     CHECK_EQ(query_font_size(plain_24.blocks[0].text_layout.get(), 0u), 24.0f);
 
@@ -802,7 +808,7 @@ TEST(Slice32_Contracts, EmptyDestinationLinkAndHeadingInlineCodeAndInvalidUtf8Fa
                    .has_value());
     }
 
-    // 2. Inline code inside Heading uses monospace family at >= max(code_dip, h1_dip * 0.92f).
+    // 2. Inline code inside Heading uses monospace family at >= max(inline_code_dip, h1_dip * 0.875f).
     {
         constexpr std::string_view kMd = "# Title `fn()`\n";
         const core::ParsedDocument doc = core::parse_markdown(kMd, core::NoteFormat::Markdown);
@@ -811,12 +817,12 @@ TEST(Slice32_Contracts, EmptyDestinationLinkAndHeadingInlineCodeAndInvalidUtf8Fa
             renderer.build_layout(doc, core::NoteFormat::Markdown, kMd, 500.0f);
         REQUIRE(layout.blocks.size() == 1u);
         REQUIRE(static_cast<bool>(layout.blocks[0].text_layout));
-        // "Title " is 6 UTF-16 code units; "fn()" starts at index 6.
-        CHECK(query_family_name(layout.blocks[0].text_layout.get(), 6u) == fonts.mono_family_name());
+        // "Title " is 6 UTF-16 code units; index 6 is leading NBSP pad, "fn()" starts at index 7.
+        CHECK(query_family_name(layout.blocks[0].text_layout.get(), 7u) == fonts.mono_family_name());
         FLOAT code_sz = 0.0f;
-        REQUIRE(SUCCEEDED(layout.blocks[0].text_layout->GetFontSize(6u, &code_sz, nullptr)));
+        REQUIRE(SUCCEEDED(layout.blocks[0].text_layout->GetFontSize(7u, &code_sz, nullptr)));
         const float expected_min =
-            std::max(theme.typography.code_dip, theme.typography.heading_dip(1) * 0.92f);
+            std::max(theme.typography.inline_code_dip, theme.typography.heading_dip(1) * 0.875f);
         CHECK(code_sz >= expected_min - 0.01f);
     }
 

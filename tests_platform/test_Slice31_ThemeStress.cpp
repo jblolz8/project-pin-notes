@@ -494,7 +494,7 @@ TEST(Slice31_Theme, CoreDefaultsExactCollapseThresholdsDegeneratesAndColorBytes)
 
     // Typography heading_dip clamping.
     for (int level : {INT_MIN, -1, 0, 1}) {
-        CHECK_EQ(theme.typography.heading_dip(level), 28.0f);
+        CHECK_EQ(theme.typography.heading_dip(level), 24.0f);
     }
     for (int level : {6, 7, INT_MAX}) {
         CHECK_EQ(theme.typography.heading_dip(level), 16.0f);

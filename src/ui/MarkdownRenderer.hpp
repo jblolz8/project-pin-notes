@@ -46,6 +46,13 @@ struct LinkHitTarget {
     bool operator==(const LinkHitTarget&) const = default;
 };
 
+struct CodeCopyHitTarget {
+    core::RectDip rect{};
+    std::size_t block_index = 0;
+
+    constexpr bool operator==(const CodeCopyHitTarget&) const noexcept = default;
+};
+
 struct LaidOutBlock {
     core::BlockKind kind = core::BlockKind::Paragraph;
     std::size_t source_block_index = 0;
@@ -58,9 +65,12 @@ struct LaidOutBlock {
     bool is_task = false;
     bool task_checked = false;
     bool is_plain_text = false;
+    bool dimmed = false;
 
     core::RectDip bounds{};
     core::RectDip well_rect{};
+    core::RectDip code_header_rect{};
+    core::RectDip copy_btn_rect{};
     core::RectDip checkbox_rect{};
     core::RectDip rule_rect{};
     float text_origin_x = 0.0f;
@@ -71,6 +81,7 @@ struct LaidOutBlock {
 
     platform::UniqueComPtr<IDWriteTextLayout> text_layout{};
     platform::UniqueComPtr<IDWriteTextLayout> marker_layout{};
+    platform::UniqueComPtr<IDWriteTextLayout> code_lang_layout{};
     std::vector<DWRITE_TEXT_RANGE> link_ranges;
     std::vector<core::RectDip> inline_code_rects;
 };
@@ -93,7 +104,10 @@ struct ViewLayout {
     std::vector<LaidOutBlock> blocks;
     std::vector<CheckboxHitTarget> checkbox_targets;
     std::vector<LinkHitTarget> link_targets;
+    std::vector<CodeCopyHitTarget> code_copy_targets;
     std::vector<float> heading_y_offsets;
+    platform::UniqueComPtr<IDWriteTextLayout> copy_label_layout{};
+    platform::UniqueComPtr<IDWriteTextLayout> copied_label_layout{};
 };
 
 // Pure Direct2D + DirectWrite View Mode layout & renderer for .md and plain .txt notes.
@@ -112,7 +126,8 @@ public:
     void render(ID2D1RenderTarget* rt,
                 const ViewLayout& layout,
                 const core::RectDip& viewport_dip,
-                float scroll_y_dip) const;
+                float scroll_y_dip,
+                std::optional<std::size_t> copied_block_index = std::nullopt) const;
 
 private:
     IDWriteFactory* dwrite_factory_ = nullptr;
@@ -130,6 +145,13 @@ std::optional<std::size_t> hit_test_checkbox(const ViewLayout& layout,
 // Hit-tests View Mode hyperlinks in viewport-local DIPs with scroll offset.
 // Returns a non-owning view of the target URL backed by layout.link_targets when hit.
 std::optional<std::string_view> hit_test_link(const ViewLayout& layout,
+                                              float x_dip,
+                                              float y_dip,
+                                              float scroll_y_dip) noexcept;
+
+// Hit-tests View Mode fenced code block "Copy" buttons in viewport-local DIPs with scroll offset.
+// Returns the source ParsedDocument block index when hit, else std::nullopt.
+std::optional<std::size_t> hit_test_code_copy(const ViewLayout& layout,
                                               float x_dip,
                                               float y_dip,
                                               float scroll_y_dip) noexcept;

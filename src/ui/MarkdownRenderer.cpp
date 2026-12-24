@@ -46,8 +46,15 @@ constexpr float kCheckboxSizeDip = 14.0f;
 
 constexpr float kCodeWellPadX = 10.0f;
 constexpr float kCodeWellPadY = 8.0f;
-constexpr float kInlineCodePadX = 1.5f;
-constexpr float kInlineCodePadY = 0.5f;
+constexpr float kCodeHeaderHeightDip = 20.0f;
+constexpr float kCodeCopyBtnWidthDip = 48.0f;
+constexpr float kCodeCopyBtnHeightDip = 16.0f;
+constexpr float kCodeCopyBtnMarginXDip = 4.0f;
+constexpr float kCodeCopyBtnMarginYDip = 2.0f;
+constexpr float kCodeHeaderFontDip = 11.0f;
+constexpr float kCodeCopyBtnFontDip = 10.5f;
+constexpr float kInlineCodePadY = 1.5f;
+constexpr float kMinInlineCodeFontDip = 12.0f;
 constexpr float kHrHeightDip = 12.0f;
 
 constexpr std::size_t kMaxHyperlinkLength = 32767u;
@@ -121,14 +128,30 @@ BuiltInlineText build_utf16_inline_text(const std::vector<core::InlineSpan>& inl
         if (wide_part.empty()) {
             continue;
         }
+        // Wrap non-empty inline code spans with symmetric no-break spaces (U+00A0, line-break
+        // class GL) shaped in bundled IBM Plex Sans at inline_code_size so HitTestTextRange
+        // includes real horizontal breathing room (~3.3 DIP/side) with zero OS font fallback
+        // and without detaching padding spaces on line wraps.
+        const bool is_code = core::has_style(span.style, core::InlineStyle::Code);
+        const std::size_t extra_pad = is_code ? 2u : 0u;
+        if (wide_part.size() > (kMaxU32 - extra_pad)) {
+            break;
+        }
+        const std::size_t total_part_len = wide_part.size() + extra_pad;
         if (result.wide_text.size() >= kMaxU32 ||
-            wide_part.size() > (kMaxU32 - result.wide_text.size())) {
+            total_part_len > (kMaxU32 - result.wide_text.size())) {
             break;
         }
 
         const UINT32 start_pos = static_cast<UINT32>(result.wide_text.size());
-        const UINT32 len = static_cast<UINT32>(wide_part.size());
-        result.wide_text.append(wide_part);
+        const UINT32 len = static_cast<UINT32>(total_part_len);
+        if (is_code) {
+            result.wide_text.push_back(L'\u00A0');
+            result.wide_text.append(wide_part);
+            result.wide_text.push_back(L'\u00A0');
+        } else {
+            result.wide_text.append(wide_part);
+        }
 
         if (span.style != core::InlineStyle::None) {
             result.ranges.push_back(InlineRangeRecord{
@@ -309,9 +332,41 @@ struct LinkDrawingEffectGuard {
     LinkDrawingEffectGuard& operator=(const LinkDrawingEffectGuard&) = delete;
 };
 
+void draw_d2d_bevel(ID2D1RenderTarget* rt,
+                    const core::RectDip& rc,
+                    COLORREF outer_tl,
+                    COLORREF outer_br,
+                    COLORREF inner_tl,
+                    COLORREF inner_br,
+                    ID2D1SolidColorBrush* brush) noexcept {
+    const float x0 = rc.x;
+    const float y0 = rc.y;
+    const float x1 = rc.x + rc.width;
+    const float y1 = rc.y + rc.height;
+
+    brush->SetColor(to_d2d_color(outer_tl));
+    rt->FillRectangle(D2D1::RectF(x0, y0, x1, y0 + 1.0f), brush);
+    rt->FillRectangle(D2D1::RectF(x0, y0, x0 + 1.0f, y1), brush);
+
+    brush->SetColor(to_d2d_color(outer_br));
+    rt->FillRectangle(D2D1::RectF(x0, y1 - 1.0f, x1, y1), brush);
+    rt->FillRectangle(D2D1::RectF(x1 - 1.0f, y0, x1, y1), brush);
+
+    if (rc.width >= 4.0f && rc.height >= 4.0f) {
+        brush->SetColor(to_d2d_color(inner_tl));
+        rt->FillRectangle(D2D1::RectF(x0 + 1.0f, y0 + 1.0f, x1 - 1.0f, y0 + 2.0f), brush);
+        rt->FillRectangle(D2D1::RectF(x0 + 1.0f, y0 + 1.0f, x0 + 2.0f, y1 - 1.0f), brush);
+
+        brush->SetColor(to_d2d_color(inner_br));
+        rt->FillRectangle(D2D1::RectF(x0 + 1.0f, y1 - 2.0f, x1 - 1.0f, y1 - 1.0f), brush);
+        rt->FillRectangle(D2D1::RectF(x1 - 2.0f, y0 + 1.0f, x1 - 1.0f, y1 - 1.0f), brush);
+    }
+}
+
 void draw_win98_checkbox(ID2D1RenderTarget* rt,
                          const core::RectDip& rc,
                          bool checked,
+                         bool dimmed,
                          ID2D1SolidColorBrush* brush,
                          const ThemePalette& pal) noexcept {
     if (rt == nullptr || brush == nullptr || rc.empty()) {
@@ -320,39 +375,40 @@ void draw_win98_checkbox(ID2D1RenderTarget* rt,
 
     const float x0 = rc.x;
     const float y0 = rc.y;
-    const float x1 = rc.x + rc.width;
-    const float y1 = rc.y + rc.height;
 
-    brush->SetColor(to_d2d_color(pal.surface));
-    rt->FillRectangle(D2D1::RectF(x0, y0, x1, y1), brush);
+    brush->SetColor(to_d2d_color(dimmed ? pal.blockquote_bg : pal.surface));
+    rt->FillRectangle(to_d2d_rect(rc), brush);
 
-    // Authentic Win98 2px EDGE_SUNKEN bevel.
-    brush->SetColor(to_d2d_color(pal.shadow));
-    rt->FillRectangle(D2D1::RectF(x0, y0, x1, y0 + 1.0f), brush);
-    rt->FillRectangle(D2D1::RectF(x0, y0, x0 + 1.0f, y1), brush);
-
-    brush->SetColor(to_d2d_color(pal.highlight));
-    rt->FillRectangle(D2D1::RectF(x0, y1 - 1.0f, x1, y1), brush);
-    rt->FillRectangle(D2D1::RectF(x1 - 1.0f, y0, x1, y1), brush);
-
-    if (rc.width >= 4.0f && rc.height >= 4.0f) {
-        brush->SetColor(to_d2d_color(pal.dark_shadow));
-        rt->FillRectangle(D2D1::RectF(x0 + 1.0f, y0 + 1.0f, x1 - 1.0f, y0 + 2.0f), brush);
-        rt->FillRectangle(D2D1::RectF(x0 + 1.0f, y0 + 1.0f, x0 + 2.0f, y1 - 1.0f), brush);
-
-        brush->SetColor(to_d2d_color(pal.chrome_face));
-        rt->FillRectangle(D2D1::RectF(x0 + 1.0f, y1 - 2.0f, x1 - 1.0f, y1 - 1.0f), brush);
-        rt->FillRectangle(D2D1::RectF(x1 - 2.0f, y0 + 1.0f, x1 - 1.0f, y1 - 1.0f), brush);
-    }
+    // Authentic Win98 2px EDGE_SUNKEN bevel (muted when dimmed).
+    draw_d2d_bevel(rt, rc, dimmed ? pal.code_well_border : pal.shadow, pal.highlight,
+                   dimmed ? pal.text_checked : pal.dark_shadow, pal.chrome_face, brush);
 
     if (checked) {
-        brush->SetColor(to_d2d_color(pal.checkbox_check));
+        brush->SetColor(to_d2d_color(dimmed ? pal.text_checked : pal.checkbox_check));
         const D2D1_POINT_2F p0 = D2D1::Point2F(x0 + rc.width * 0.22f, y0 + rc.height * 0.52f);
         const D2D1_POINT_2F p1 = D2D1::Point2F(x0 + rc.width * 0.43f, y0 + rc.height * 0.74f);
         const D2D1_POINT_2F p2 = D2D1::Point2F(x0 + rc.width * 0.78f, y0 + rc.height * 0.28f);
         rt->DrawLine(p0, p1, brush, 2.0f);
         rt->DrawLine(p1, p2, brush, 2.0f);
     }
+}
+
+void draw_win98_d2d_button_frame(ID2D1RenderTarget* rt,
+                                 const core::RectDip& rc,
+                                 bool sunken,
+                                 ID2D1SolidColorBrush* brush,
+                                 const ThemePalette& pal) noexcept {
+    if (rt == nullptr || brush == nullptr || rc.empty()) {
+        return;
+    }
+
+    brush->SetColor(to_d2d_color(sunken ? pal.code_well_bg : pal.chrome_face));
+    rt->FillRectangle(to_d2d_rect(rc), brush);
+
+    draw_d2d_bevel(rt, rc, sunken ? pal.shadow : pal.highlight,
+                   sunken ? pal.highlight : pal.dark_shadow,
+                   sunken ? pal.dark_shadow : pal.chrome_face,
+                   sunken ? pal.chrome_face : pal.shadow, brush);
 }
 
 }  // namespace
@@ -404,6 +460,9 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
     const float code_dip =
         std::max({kMinBaseBodyFontDip, theme_->typography.code_dip,
                   font_loader_->base_body_font_dip()});
+    const float inline_code_base_dip =
+        std::max({kMinInlineCodeFontDip, theme_->typography.inline_code_dip,
+                  base_body_dip * 0.875f});
     const float content_width =
         std::max(kMinTextColumnWidthDip, layout.viewport_width_dip - 2.0f * kPagePaddingX);
 
@@ -507,12 +566,54 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
         return slot ? slot.get() : body_fmt.get();
     };
 
+    platform::UniqueComPtr<IDWriteTextFormat> code_lang_fmt{};
+    auto ensure_code_lang_fmt = [&]() -> IDWriteTextFormat* {
+        if (!code_lang_fmt) {
+            code_lang_fmt = font_loader_->create_text_format(
+                dwrite_factory_, true, kCodeHeaderFontDip, DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL);
+            if (code_lang_fmt) {
+                (void)code_lang_fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                (void)code_lang_fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+        }
+        return code_lang_fmt.get();
+    };
+
+    bool copy_labels_built = false;
+    auto ensure_copy_labels = [&]() {
+        if (copy_labels_built) {
+            return;
+        }
+        copy_labels_built = true;
+        auto btn_fmt = font_loader_->create_text_format(
+            dwrite_factory_, false, kCodeCopyBtnFontDip, DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL);
+        if (!btn_fmt) {
+            return;
+        }
+        (void)btn_fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        (void)btn_fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        (void)btn_fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        constexpr wchar_t kCopyText[] = L"Copy";
+        constexpr wchar_t kCopiedText[] = L"Copied!";
+        (void)dwrite_factory_->CreateTextLayout(
+            kCopyText, 4u, btn_fmt.get(), kCodeCopyBtnWidthDip, kCodeCopyBtnHeightDip,
+            layout.copy_label_layout.put());
+        (void)dwrite_factory_->CreateTextLayout(
+            kCopiedText, 7u, btn_fmt.get(), kCodeCopyBtnWidthDip, kCodeCopyBtnHeightDip,
+            layout.copied_label_layout.put());
+    };
+
     const std::wstring mono_family_name(font_loader_->mono_family_name());
 
     layout.blocks.reserve(doc.blocks.size());
 
     float cursor_y = kPagePaddingY;
     const float right_edge = kPagePaddingX + content_width;
+    std::optional<std::uint32_t> checked_ancestor_depth{};
+    std::optional<std::uint32_t> checked_ancestor_quote_depth{};
 
     for (std::size_t idx = 0; idx < doc.blocks.size(); ++idx) {
         const core::RenderBlock& src = doc.blocks[idx];
@@ -538,6 +639,34 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
         out.list_number = src.list_number;
         out.is_task = src.is_task;
         out.task_checked = src.task_checked;
+
+        // O(1) checked-task ancestor tracking so checked tasks dim themselves and all nested
+        // descendants, stopping immediately at the next sibling or outer block.
+        if (checked_ancestor_quote_depth.has_value() &&
+            src.quote_depth < *checked_ancestor_quote_depth) {
+            checked_ancestor_depth.reset();
+            checked_ancestor_quote_depth.reset();
+        }
+        if (src.kind == core::BlockKind::ListItem) {
+            if (checked_ancestor_depth.has_value() && src.list_depth <= *checked_ancestor_depth) {
+                checked_ancestor_depth.reset();
+                checked_ancestor_quote_depth.reset();
+            }
+            if (checked_ancestor_depth.has_value()) {
+                out.dimmed = true;
+            } else if (src.is_task && src.task_checked) {
+                out.dimmed = true;
+                checked_ancestor_depth = src.list_depth;
+                checked_ancestor_quote_depth = src.quote_depth;
+            }
+        } else if (checked_ancestor_depth.has_value()) {
+            if (src.enclosing_list_count <= *checked_ancestor_depth) {
+                checked_ancestor_depth.reset();
+                checked_ancestor_quote_depth.reset();
+            } else {
+                out.dimmed = true;
+            }
+        }
 
         // Compute horizontal indentation (enclosing lists + quote nesting) clamped safely.
         const float max_indent = std::max(0.0f, content_width - kMinTextColumnWidthDip);
@@ -621,10 +750,52 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
 
             const float block_top = cursor_y;
             const float well_y = block_top + quote_pad_y;
-            const float well_h = text_h + 2.0f * kCodeWellPadY;
+            const float well_h = kCodeHeaderHeightDip + text_h + 2.0f * kCodeWellPadY;
             out.well_rect = core::RectDip{block_x, well_y, avail_width, well_h};
+            out.code_header_rect = core::RectDip{block_x, well_y, avail_width, kCodeHeaderHeightDip};
+
+            ensure_copy_labels();
+            const float btn_w = std::min(
+                kCodeCopyBtnWidthDip, std::max(0.0f, avail_width - 2.0f * kCodeCopyBtnMarginXDip));
+            if (btn_w >= 12.0f) {
+                const float btn_x = block_x + avail_width - kCodeCopyBtnMarginXDip - btn_w;
+                const float btn_y = well_y + kCodeCopyBtnMarginYDip;
+                out.copy_btn_rect =
+                    core::RectDip{btn_x, btn_y, btn_w, kCodeCopyBtnHeightDip};
+                layout.code_copy_targets.push_back(CodeCopyHitTarget{out.copy_btn_rect, idx});
+            }
+
+            if (!src.code_language.empty()) {
+                const float lang_right = !out.copy_btn_rect.empty()
+                                             ? (out.copy_btn_rect.x - 4.0f)
+                                             : (block_x + avail_width - pad_x);
+                const float lang_w = std::max(0.0f, lang_right - (block_x + pad_x));
+                if (lang_w >= 8.0f) {
+                    if (IDWriteTextFormat* lang_fmt = ensure_code_lang_fmt(); lang_fmt != nullptr) {
+                        std::wstring wide_lang;
+                        if (auto conv = platform::utf8_to_wide(src.code_language);
+                            conv.has_value()) {
+                            wide_lang = std::move(*conv);
+                        } else {
+                            wide_lang = L"\uFFFD";
+                        }
+                        if (!wide_lang.empty() &&
+                            wide_lang.size() <=
+                                static_cast<std::size_t>(std::numeric_limits<UINT32>::max())) {
+                            platform::UniqueComPtr<IDWriteTextLayout> lang_layout{};
+                            if (SUCCEEDED(dwrite_factory_->CreateTextLayout(
+                                    wide_lang.c_str(), static_cast<UINT32>(wide_lang.size()),
+                                    lang_fmt, lang_w, kCodeHeaderHeightDip, lang_layout.put())) &&
+                                lang_layout) {
+                                out.code_lang_layout = std::move(lang_layout);
+                            }
+                        }
+                    }
+                }
+            }
+
             out.text_origin_x = block_x + pad_x;
-            out.text_origin_y = well_y + kCodeWellPadY;
+            out.text_origin_y = well_y + kCodeHeaderHeightDip + kCodeWellPadY;
 
             const float total_h = well_h + 2.0f * quote_pad_y;
             const float bounds_x = (out.quote_depth > 0) ? out.quote_bar_start_x : block_x;
@@ -636,12 +807,12 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
 
         // Heading, Paragraph, or ListItem: inline-styled DirectWrite text layout.
         IDWriteTextFormat* base_fmt = body_fmt.get();
-        float inline_code_size = code_dip;
+        float inline_code_size = inline_code_base_dip;
         if (src.kind == core::BlockKind::Heading) {
             const int lvl = std::clamp<int>(src.heading_level, 1, 6);
             base_fmt = ensure_heading_fmt(lvl);
             const float h_size = std::max(base_body_dip, theme_->typography.heading_dip(lvl));
-            inline_code_size = std::max(code_dip, h_size * 0.92f);
+            inline_code_size = std::max(inline_code_base_dip, h_size * 0.875f);
         }
 
         float text_x = block_x;
@@ -719,16 +890,28 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
                         (void)text_layout->SetStrikethrough(TRUE, rec.range);
                     }
                     if (core::has_style(rec.style, core::InlineStyle::Code)) {
-                        if (IDWriteFontCollection* mc = ensure_mono_collection(); mc != nullptr) {
-                            (void)text_layout->SetFontCollection(mc, rec.range);
-                        }
-                        (void)text_layout->SetFontFamilyName(mono_family_name.c_str(), rec.range);
                         (void)text_layout->SetFontSize(inline_code_size, rec.range);
+                        if (rec.range.length > 2u) {
+                            const DWRITE_TEXT_RANGE inner_range{
+                                rec.range.startPosition + 1u, rec.range.length - 2u};
+                            if (IDWriteFontCollection* mc = ensure_mono_collection();
+                                mc != nullptr) {
+                                (void)text_layout->SetFontCollection(mc, inner_range);
+                            }
+                            (void)text_layout->SetFontFamilyName(
+                                mono_family_name.c_str(), inner_range);
+                        }
                     }
                     if (core::has_style(rec.style, core::InlineStyle::Link) && !rec.href.empty()) {
                         (void)text_layout->SetUnderline(TRUE, rec.range);
                         out.link_ranges.push_back(rec.range);
                     }
+                }
+
+                // Checked task items and their nested ListItem descendants receive full strikethrough.
+                if (src.kind == core::BlockKind::ListItem && out.dimmed) {
+                    (void)text_layout->SetStrikethrough(
+                        TRUE, DWRITE_TEXT_RANGE{0u, static_cast<UINT32>(built.wide_text.size())});
                 }
 
                 // Compute hit-test boxes AFTER all font/size formatting spans are applied
@@ -738,11 +921,15 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
                         for_each_hit_test_rect(
                             text_layout.get(), rec.range, text_x, text_y,
                             [&](const core::RectDip& r) {
+                                const float target_pill_h =
+                                    inline_code_size * 1.15f + 2.0f * kInlineCodePadY;
+                                const float pill_h = std::min(r.height, target_pill_h);
+                                const float pill_y = r.y + (r.height - pill_h) * 0.5f;
                                 out.inline_code_rects.push_back(core::RectDip{
-                                    std::max(0.0f, r.x - kInlineCodePadX),
-                                    std::max(0.0f, r.y - kInlineCodePadY),
-                                    r.width + 2.0f * kInlineCodePadX,
-                                    r.height + 2.0f * kInlineCodePadY});
+                                    std::max(0.0f, r.x),
+                                    std::max(0.0f, pill_y),
+                                    r.width,
+                                    pill_h});
                             });
                     }
                     if (core::has_style(rec.style, core::InlineStyle::Link) && !rec.href.empty()) {
@@ -809,7 +996,8 @@ ViewLayout MarkdownRenderer::build_layout(const core::ParsedDocument& doc,
 void MarkdownRenderer::render(ID2D1RenderTarget* rt,
                               const ViewLayout& layout,
                               const core::RectDip& viewport_dip,
-                              float scroll_y_dip) const {
+                              float scroll_y_dip,
+                              std::optional<std::size_t> copied_block_index) const {
     if (rt == nullptr || theme_ == nullptr || viewport_dip.empty()) {
         return;
     }
@@ -847,6 +1035,7 @@ void MarkdownRenderer::render(ID2D1RenderTarget* rt,
 
     ClipTransformGuard clip_guard(rt, vp_rect, viewport_dip.x, viewport_dip.y - safe_scroll_y);
     platform::UniqueComPtr<ID2D1SolidColorBrush> link_brush{};
+    platform::UniqueComPtr<ID2D1SolidColorBrush> dimmed_link_brush{};
 
     for (auto it = first_visible; it != layout.blocks.end(); ++it) {
         const LaidOutBlock& block = *it;
@@ -864,7 +1053,7 @@ void MarkdownRenderer::render(ID2D1RenderTarget* rt,
             brush->SetColor(to_d2d_color(pal.blockquote_bg));
             rt->FillRectangle(to_d2d_rect(block.bounds), brush.get());
 
-            brush->SetColor(to_d2d_color(pal.blockquote_bar));
+            brush->SetColor(to_d2d_color(block.dimmed ? pal.code_well_border : pal.blockquote_bar));
             for (std::uint32_t d = 0; d < block.quote_depth; ++d) {
                 const float bar_x =
                     block.quote_bar_start_x + static_cast<float>(d) * kQuoteIndentPerLevel;
@@ -874,29 +1063,94 @@ void MarkdownRenderer::render(ID2D1RenderTarget* rt,
             }
         }
 
-        // 2. Fenced/indented code well box.
+        // 2. Fenced/indented code well box, header bar, language label, and "Copy" button.
         if (block.kind == core::BlockKind::CodeBlock && !block.well_rect.empty()) {
             const D2D1_RECT_F well = to_d2d_rect(block.well_rect);
-            brush->SetColor(to_d2d_color(pal.code_well_bg));
+            const COLORREF well_bg = block.dimmed ? pal.blockquote_bg : pal.code_well_bg;
+            const COLORREF well_border = block.dimmed ? pal.inline_code_border : pal.code_well_border;
+
+            brush->SetColor(to_d2d_color(well_bg));
             rt->FillRectangle(well, brush.get());
 
-            brush->SetColor(to_d2d_color(pal.code_well_border));
+            if (!block.code_header_rect.empty()) {
+                const D2D1_RECT_F hdr = to_d2d_rect(block.code_header_rect);
+                brush->SetColor(
+                    to_d2d_color(block.dimmed ? pal.code_header_bg_dimmed : pal.code_header_bg));
+                rt->FillRectangle(hdr, brush.get());
+
+                // Bottom 1px divider separating header bar from code body.
+                brush->SetColor(to_d2d_color(well_border));
+                rt->FillRectangle(
+                    D2D1::RectF(hdr.left, hdr.bottom - 1.0f, hdr.right, hdr.bottom), brush.get());
+
+                if (block.code_lang_layout) {
+                    const float lang_right = !block.copy_btn_rect.empty()
+                                                 ? (block.copy_btn_rect.x - 4.0f)
+                                                 : (hdr.right - 4.0f);
+                    if (lang_right > block.text_origin_x) {
+                        rt->PushAxisAlignedClip(
+                            D2D1::RectF(block.text_origin_x, hdr.top, lang_right, hdr.bottom - 1.0f),
+                            D2D1_ANTIALIAS_MODE_ALIASED);
+                        brush->SetColor(
+                            to_d2d_color(block.dimmed ? pal.text_checked : pal.text_muted));
+                        rt->DrawTextLayout(
+                            D2D1::Point2F(block.text_origin_x, hdr.top),
+                            block.code_lang_layout.get(), brush.get(),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        rt->PopAxisAlignedClip();
+                    }
+                }
+
+                if (!block.copy_btn_rect.empty()) {
+                    const bool is_copied = copied_block_index.has_value() &&
+                                           *copied_block_index == block.source_block_index;
+                    draw_win98_d2d_button_frame(rt, block.copy_btn_rect, is_copied, brush.get(),
+                                                pal);
+
+                    IDWriteTextLayout* btn_label =
+                        is_copied ? layout.copied_label_layout.get() : layout.copy_label_layout.get();
+                    if (btn_label != nullptr) {
+                        const D2D1_RECT_F btn_clip = to_d2d_rect(block.copy_btn_rect);
+                        rt->PushAxisAlignedClip(btn_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                        const float dx =
+                            (block.copy_btn_rect.width - kCodeCopyBtnWidthDip) * 0.5f +
+                            (is_copied ? 1.0f : 0.0f);
+                        const float dy =
+                            (block.copy_btn_rect.height - kCodeCopyBtnHeightDip) * 0.5f +
+                            (is_copied ? 1.0f : 0.0f);
+                        brush->SetColor(to_d2d_color(
+                            is_copied ? pal.title_active_left
+                                      : (block.dimmed ? pal.text_checked : pal.text_primary)));
+                        rt->DrawTextLayout(
+                            D2D1::Point2F(block.copy_btn_rect.x + dx, block.copy_btn_rect.y + dy),
+                            btn_label, brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        rt->PopAxisAlignedClip();
+                    }
+                }
+            }
+
+            brush->SetColor(to_d2d_color(well_border));
             const D2D1_RECT_F stroke = D2D1::RectF(
                 well.left + 0.5f, well.top + 0.5f, well.right - 0.5f, well.bottom - 0.5f);
             rt->DrawRectangle(stroke, brush.get(), 1.0f);
         }
 
-        // 3. Inline code highlights (behind text layout).
+        // 3. Inline code pills (behind text layout).
         if (!block.inline_code_rects.empty()) {
+            const COLORREF pill_bg = block.dimmed ? pal.blockquote_bg : pal.inline_code_bg;
+            const COLORREF pill_border = pal.inline_code_border;
             for (const core::RectDip& r : block.inline_code_rects) {
                 if (r.empty()) {
                     continue;
                 }
                 const D2D1_RECT_F dr = to_d2d_rect(r);
-                brush->SetColor(to_d2d_color(pal.code_well_bg));
+                brush->SetColor(to_d2d_color(pill_bg));
                 rt->FillRectangle(dr, brush.get());
-                brush->SetColor(to_d2d_color(pal.code_well_border));
-                rt->DrawRectangle(dr, brush.get(), 0.75f);
+                brush->SetColor(to_d2d_color(pill_border));
+                const float inset = std::min(0.375f, std::min(r.width, r.height) * 0.25f);
+                const D2D1_RECT_F stroke = D2D1::RectF(
+                    dr.left + inset, dr.top + inset, dr.right - inset, dr.bottom - inset);
+                rt->DrawRectangle(stroke, brush.get(), 0.75f);
             }
         }
 
@@ -905,21 +1159,23 @@ void MarkdownRenderer::render(ID2D1RenderTarget* rt,
             const float x0 = block.rule_rect.x;
             const float x1 = block.rule_rect.x + block.rule_rect.width;
             const float y0 = block.rule_rect.y;
-            brush->SetColor(to_d2d_color(pal.rule_line));
+            brush->SetColor(to_d2d_color(block.dimmed ? pal.inline_code_border : pal.rule_line));
             rt->FillRectangle(D2D1::RectF(x0, y0, x1, y0 + 1.0f), brush.get());
             brush->SetColor(to_d2d_color(pal.chrome_face));
             rt->FillRectangle(D2D1::RectF(x0, y0 + 1.0f, x1, y0 + 2.0f), brush.get());
         } else if (block.kind == core::BlockKind::Heading && !block.rule_rect.empty()) {
-            brush->SetColor(to_d2d_color(pal.code_well_border));
+            brush->SetColor(
+                to_d2d_color(block.dimmed ? pal.inline_code_border : pal.code_well_border));
             rt->FillRectangle(to_d2d_rect(block.rule_rect), brush.get());
         }
 
         // 5. List item marker (Win98 3D checkbox, bullet, or ordinal).
         if (block.kind == core::BlockKind::ListItem) {
             if (block.is_task) {
-                draw_win98_checkbox(rt, block.checkbox_rect, block.task_checked, brush.get(), pal);
+                draw_win98_checkbox(rt, block.checkbox_rect, block.task_checked, block.dimmed,
+                                    brush.get(), pal);
             } else if (block.marker_layout) {
-                brush->SetColor(to_d2d_color(pal.text_primary));
+                brush->SetColor(to_d2d_color(block.dimmed ? pal.text_checked : pal.text_primary));
                 rt->DrawTextLayout(
                     D2D1::Point2F(block.marker_origin_x, block.marker_origin_y),
                     block.marker_layout.get(), brush.get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -928,12 +1184,30 @@ void MarkdownRenderer::render(ID2D1RenderTarget* rt,
 
         // 6. Main block text layout (with temporary link drawing-effect brush restored on exit).
         if (block.text_layout) {
-            if (!block.link_ranges.empty() && !link_brush) {
-                link_brush = create_brush(rt, pal.hyperlink);
+            ID2D1SolidColorBrush* active_link_brush = nullptr;
+            if (!block.link_ranges.empty()) {
+                if (block.dimmed) {
+                    if (!dimmed_link_brush) {
+                        dimmed_link_brush = create_brush(rt, pal.hyperlink_checked);
+                    }
+                    active_link_brush = dimmed_link_brush.get();
+                } else {
+                    if (!link_brush) {
+                        link_brush = create_brush(rt, pal.hyperlink);
+                    }
+                    active_link_brush = link_brush.get();
+                }
             }
-            brush->SetColor(to_d2d_color(pal.text_primary));
+
+            COLORREF text_color = pal.text_primary;
+            if (block.dimmed) {
+                text_color = pal.text_checked;
+            } else if (block.kind == core::BlockKind::Heading && block.heading_level == 6) {
+                text_color = pal.text_muted;
+            }
+            brush->SetColor(to_d2d_color(text_color));
             LinkDrawingEffectGuard link_guard(
-                block.text_layout.get(), block.link_ranges, link_brush.get());
+                block.text_layout.get(), block.link_ranges, active_link_brush);
             rt->DrawTextLayout(
                 D2D1::Point2F(block.text_origin_x, block.text_origin_y),
                 block.text_layout.get(), brush.get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -974,6 +1248,25 @@ std::optional<std::string_view> hit_test_link(const ViewLayout& layout,
     for (const LinkHitTarget& target : layout.link_targets) {
         if (rect_contains(target.rect, x_dip, doc_y)) {
             return std::string_view{target.href};
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::size_t> hit_test_code_copy(const ViewLayout& layout,
+                                              float x_dip,
+                                              float y_dip,
+                                              float scroll_y_dip) noexcept {
+    if (!std::isfinite(x_dip) || !std::isfinite(y_dip) || !std::isfinite(scroll_y_dip)) {
+        return std::nullopt;
+    }
+    const float doc_y = y_dip + scroll_y_dip;
+    if (!std::isfinite(doc_y)) {
+        return std::nullopt;
+    }
+    for (const CodeCopyHitTarget& target : layout.code_copy_targets) {
+        if (rect_contains(target.rect, x_dip, doc_y)) {
+            return target.block_index;
         }
     }
     return std::nullopt;

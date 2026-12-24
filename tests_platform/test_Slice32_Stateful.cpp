@@ -304,10 +304,6 @@ bool is_strong_green(const BgraPixel& p) noexcept {
     return p.g >= 140u && p.r < 70u && p.b < 70u;
 }
 
-bool is_navy_check(const BgraPixel& p) noexcept {
-    return p.b >= 95u && p.b <= 165u && p.r < 45u && p.g < 45u;
-}
-
 bool is_dark_ink(const BgraPixel& p) noexcept {
     return p.r < 80u && p.g < 80u && p.b < 80u;
 }
@@ -622,15 +618,25 @@ TEST(Slice32_Stateful, CheckboxPatchFormatSwitchAndMoveAssign_LeavesNoStaleTarge
     REQUIRE(canvas_b.valid());
     REQUIRE(canvas_c.valid());
 
+    auto inset_inner = [](const RectDip& r) noexcept {
+        // Hit target expands ~2px around the 14px box + 2px Win98 sunken border => 4.5px inset reaches interior.
+        return RectDip{r.x + 4.5f, r.y + 4.5f, std::max(0.0f, r.width - 9.0f),
+                       std::max(0.0f, r.height - 9.0f)};
+    };
+    auto is_checked_mark = [](const BgraPixel& p) noexcept {
+        // Dimmed checked task mark (#7A7A7A) or classic navy (#000080), never white interior.
+        return p.r < 190u && p.g < 190u && p.b < 190u;
+    };
+
     // Step 1: Baseline states {true, false, false}.
     canvas_a.fill_rgb(0x11u, 0x22u, 0x33u);
     REQUIRE(SUCCEEDED(render_to_canvas(rt.get(), canvas_a, renderer, active, vp, 0.0f)));
     CHECK(cb0.checked);
     CHECK(!cb1.checked);
     CHECK(!cb2.checked);
-    CHECK(count_pixels_in_rect(canvas_a, cb0.rect, is_navy_check) > 5u);
-    CHECK(count_pixels_in_rect(canvas_a, cb1.rect, is_navy_check) == 0u);
-    CHECK(count_pixels_in_rect(canvas_a, cb2.rect, is_navy_check) == 0u);
+    CHECK(count_pixels_in_rect(canvas_a, inset_inner(cb0.rect), is_checked_mark) > 5u);
+    CHECK(count_pixels_in_rect(canvas_a, inset_inner(cb1.rect), is_checked_mark) == 0u);
+    CHECK(count_pixels_in_rect(canvas_a, inset_inner(cb2.rect), is_checked_mark) == 0u);
 
     // Step 2: Hit-test cb1 with scroll_y = 30, patch, re-parse, and move-assign over active.
     const float cb1_cx = cb1.rect.x + cb1.rect.width * 0.5f;
@@ -660,9 +666,9 @@ TEST(Slice32_Stateful, CheckboxPatchFormatSwitchAndMoveAssign_LeavesNoStaleTarge
 
     canvas_b.fill_rgb(0x11u, 0x22u, 0x33u);
     REQUIRE(SUCCEEDED(render_to_canvas(rt.get(), canvas_b, renderer, active, vp, 0.0f)));
-    CHECK(count_pixels_in_rect(canvas_b, cb0.rect, is_navy_check) > 5u);
-    CHECK(count_pixels_in_rect(canvas_b, cb1.rect, is_navy_check) > 5u);
-    CHECK(count_pixels_in_rect(canvas_b, cb2.rect, is_navy_check) == 0u);
+    CHECK(count_pixels_in_rect(canvas_b, inset_inner(cb0.rect), is_checked_mark) > 5u);
+    CHECK(count_pixels_in_rect(canvas_b, inset_inner(cb1.rect), is_checked_mark) > 5u);
+    CHECK(count_pixels_in_rect(canvas_b, inset_inner(cb2.rect), is_checked_mark) == 0u);
 
     // Step 3: Hit-test cb0 at scroll_y = 0, patch [X] -> [ ], re-parse, and move-assign.
     const float cb0_cx = cb0.rect.x + cb0.rect.width * 0.5f;
@@ -683,9 +689,9 @@ TEST(Slice32_Stateful, CheckboxPatchFormatSwitchAndMoveAssign_LeavesNoStaleTarge
 
     canvas_c.fill_rgb(0x11u, 0x22u, 0x33u);
     REQUIRE(SUCCEEDED(render_to_canvas(rt.get(), canvas_c, renderer, active, vp, 0.0f)));
-    CHECK(count_pixels_in_rect(canvas_c, cb0.rect, is_navy_check) == 0u);
-    CHECK(count_pixels_in_rect(canvas_c, cb1.rect, is_navy_check) > 5u);
-    CHECK(count_pixels_in_rect(canvas_c, cb2.rect, is_navy_check) == 0u);
+    CHECK(count_pixels_in_rect(canvas_c, inset_inner(cb0.rect), is_checked_mark) == 0u);
+    CHECK(count_pixels_in_rect(canvas_c, inset_inner(cb1.rect), is_checked_mark) > 5u);
+    CHECK(count_pixels_in_rect(canvas_c, inset_inner(cb2.rect), is_checked_mark) == 0u);
 
     // Step 4: Switch to PlainText while passing populated Markdown doc3; no stale targets survive.
     active = renderer.build_layout(doc3, NoteFormat::PlainText, body, 520.0f);
@@ -871,7 +877,7 @@ TEST(Slice32_Stateful, FontLoaderLifecycleTransitions_RebindInlineCodeCollection
     REQUIRE(l1.blocks[1].text_layout);
 
     const auto col1 = query_font_collection(l1.blocks[0].text_layout.get(), 0u);
-    const auto l1_inline_col = query_font_collection(l1.blocks[0].text_layout.get(), 5u);
+    const auto l1_inline_col = query_font_collection(l1.blocks[0].text_layout.get(), 6u);
     const auto l1_fenced_col = query_font_collection(l1.blocks[1].text_layout.get(), 0u);
     REQUIRE(col1);
     CHECK(col1.get() == fonts.dwrite_collection());
@@ -879,12 +885,12 @@ TEST(Slice32_Stateful, FontLoaderLifecycleTransitions_RebindInlineCodeCollection
     CHECK(l1_fenced_col.get() == col1.get());
     CHECK(query_family_name(l1.blocks[0].text_layout.get(), 0u) == L"IBM Plex Sans");
     CHECK(query_font_size(l1.blocks[0].text_layout.get(), 0u) == 16.0f);
-    CHECK(query_family_name(l1.blocks[0].text_layout.get(), 5u) == L"IBM Plex Mono");
-    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 5u) == 16.0f);
+    CHECK(query_family_name(l1.blocks[0].text_layout.get(), 6u) == L"IBM Plex Mono");
+    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 6u) == 14.0f);
     CHECK(query_family_name(l1.blocks[1].text_layout.get(), 0u) == L"IBM Plex Mono");
     CHECK(query_font_size(l1.blocks[1].text_layout.get(), 0u) == 16.0f);
 
-    // Step 2: Raise base body font scale to 22.0f; l1 remains immutable at 16.0f.
+    // Step 2: Raise base body font scale to 22.0f; l1 remains immutable at 16.0f (inline 14.0f -> 19.25f).
     fonts.set_base_body_font_dip(22.0f);
     CHECK(fonts.base_body_font_dip() == 22.0f);
 
@@ -893,14 +899,14 @@ TEST(Slice32_Stateful, FontLoaderLifecycleTransitions_RebindInlineCodeCollection
     REQUIRE(l2.blocks[0].text_layout);
     REQUIRE(l2.blocks[1].text_layout);
     CHECK(query_font_size(l2.blocks[0].text_layout.get(), 0u) == 22.0f);
-    CHECK(query_font_size(l2.blocks[0].text_layout.get(), 5u) == 22.0f);
+    CHECK(query_font_size(l2.blocks[0].text_layout.get(), 6u) == 19.25f);
     CHECK(query_font_size(l2.blocks[1].text_layout.get(), 0u) == 22.0f);
     CHECK(l2.content_height_dip > l1.content_height_dip);
     CHECK(query_font_size(l1.blocks[0].text_layout.get(), 0u) == 16.0f);
-    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 5u) == 16.0f);
+    CHECK(query_font_size(l1.blocks[0].text_layout.get(), 6u) == 14.0f);
     CHECK(query_font_size(l1.blocks[1].text_layout.get(), 0u) == 16.0f);
 
-    // Step 3: Unload fonts; new layouts fall back to Segoe UI / Consolas @ 22.0f, while cached l1 still renders.
+    // Step 3: Unload fonts; new layouts fall back to Segoe UI / Consolas @ 22.0f (inline 19.25f), while cached l1 still renders.
     fonts.unload();
     CHECK(fonts.dwrite_collection() == nullptr);
 
@@ -910,12 +916,12 @@ TEST(Slice32_Stateful, FontLoaderLifecycleTransitions_RebindInlineCodeCollection
     REQUIRE(l3.blocks[1].text_layout);
 
     const auto l3_body_col = query_font_collection(l3.blocks[0].text_layout.get(), 0u);
-    const auto l3_inline_col = query_font_collection(l3.blocks[0].text_layout.get(), 5u);
+    const auto l3_inline_col = query_font_collection(l3.blocks[0].text_layout.get(), 6u);
     const auto l3_fenced_col = query_font_collection(l3.blocks[1].text_layout.get(), 0u);
     CHECK(query_family_name(l3.blocks[0].text_layout.get(), 0u) == L"Segoe UI");
     CHECK(query_font_size(l3.blocks[0].text_layout.get(), 0u) == 22.0f);
-    CHECK(query_family_name(l3.blocks[0].text_layout.get(), 5u) == L"Consolas");
-    CHECK(query_font_size(l3.blocks[0].text_layout.get(), 5u) == 22.0f);
+    CHECK(query_family_name(l3.blocks[0].text_layout.get(), 6u) == L"Consolas");
+    CHECK(query_font_size(l3.blocks[0].text_layout.get(), 6u) == 19.25f);
     CHECK(query_family_name(l3.blocks[1].text_layout.get(), 0u) == L"Consolas");
     CHECK(query_font_size(l3.blocks[1].text_layout.get(), 0u) == 22.0f);
     CHECK(l3_body_col.get() != nullptr);
@@ -948,17 +954,17 @@ TEST(Slice32_Stateful, FontLoaderLifecycleTransitions_RebindInlineCodeCollection
     REQUIRE(l4.blocks[1].text_layout);
 
     const auto l4_body_col = query_font_collection(l4.blocks[0].text_layout.get(), 0u);
-    const auto l4_inline_col = query_font_collection(l4.blocks[0].text_layout.get(), 5u);
+    const auto l4_inline_col = query_font_collection(l4.blocks[0].text_layout.get(), 6u);
     const auto l4_fenced_col = query_font_collection(l4.blocks[1].text_layout.get(), 0u);
     CHECK(query_family_name(l4.blocks[0].text_layout.get(), 0u) == L"IBM Plex Sans");
     CHECK(l4_body_col.get() == fonts.dwrite_collection());
     CHECK(query_font_size(l4.blocks[0].text_layout.get(), 0u) == 22.0f);
 
-    CHECK(query_family_name(l4.blocks[0].text_layout.get(), 5u) == L"Consolas");
+    CHECK(query_family_name(l4.blocks[0].text_layout.get(), 6u) == L"Consolas");
     CHECK(l4_inline_col.get() != nullptr);
     CHECK(l4_inline_col.get() != fonts.dwrite_collection());
     CHECK(collection_contains_family(l4_inline_col.get(), L"Consolas"));
-    CHECK(query_font_size(l4.blocks[0].text_layout.get(), 5u) == 22.0f);
+    CHECK(query_font_size(l4.blocks[0].text_layout.get(), 6u) == 19.25f);
 
     CHECK(query_family_name(l4.blocks[1].text_layout.get(), 0u) == L"Consolas");
     CHECK(l4_fenced_col.get() != nullptr);
@@ -976,14 +982,14 @@ TEST(Slice32_Stateful, FontLoaderLifecycleTransitions_RebindInlineCodeCollection
     REQUIRE(l5.blocks[1].text_layout);
 
     const auto l5_body_col = query_font_collection(l5.blocks[0].text_layout.get(), 0u);
-    const auto l5_inline_col = query_font_collection(l5.blocks[0].text_layout.get(), 5u);
+    const auto l5_inline_col = query_font_collection(l5.blocks[0].text_layout.get(), 6u);
     const auto l5_fenced_col = query_font_collection(l5.blocks[1].text_layout.get(), 0u);
     CHECK(query_family_name(l5.blocks[0].text_layout.get(), 0u) == L"IBM Plex Sans");
     CHECK(l5_body_col.get() == fonts.dwrite_collection());
     CHECK(query_font_size(l5.blocks[0].text_layout.get(), 0u) == 22.0f);
-    CHECK(query_family_name(l5.blocks[0].text_layout.get(), 5u) == L"IBM Plex Mono");
+    CHECK(query_family_name(l5.blocks[0].text_layout.get(), 6u) == L"IBM Plex Mono");
     CHECK(l5_inline_col.get() == fonts.dwrite_collection());
-    CHECK(query_font_size(l5.blocks[0].text_layout.get(), 5u) == 22.0f);
+    CHECK(query_font_size(l5.blocks[0].text_layout.get(), 6u) == 19.25f);
     CHECK(query_family_name(l5.blocks[1].text_layout.get(), 0u) == L"IBM Plex Mono");
     CHECK(l5_fenced_col.get() == fonts.dwrite_collection());
     CHECK(query_font_size(l5.blocks[1].text_layout.get(), 0u) == 22.0f);

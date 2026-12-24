@@ -339,21 +339,21 @@ TEST(Slice32_Boundaries, BuildLayout_EmbeddedNulInvalidUtf8AndFourFlagComboOffse
     CHECK(has_underline == FALSE);
 
     has_underline = FALSE;
-    CHECK(SUCCEEDED(tl->GetUnderline(11u, &has_underline, nullptr)));
+    CHECK(SUCCEEDED(tl->GetUnderline(12u, &has_underline, nullptr)));
     CHECK(has_underline != FALSE);
 
     DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
-    CHECK(SUCCEEDED(tl->GetFontWeight(11u, &weight, nullptr)));
+    CHECK(SUCCEEDED(tl->GetFontWeight(12u, &weight, nullptr)));
     CHECK_EQ(weight, DWRITE_FONT_WEIGHT_BOLD);
 
     DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
-    CHECK(SUCCEEDED(tl->GetFontStyle(11u, &style, nullptr)));
+    CHECK(SUCCEEDED(tl->GetFontStyle(12u, &style, nullptr)));
     CHECK_EQ(style, DWRITE_FONT_STYLE_ITALIC);
 
     UINT32 family_len = 0u;
-    CHECK(SUCCEEDED(tl->GetFontFamilyNameLength(11u, &family_len, nullptr)));
+    CHECK(SUCCEEDED(tl->GetFontFamilyNameLength(12u, &family_len, nullptr)));
     std::wstring family_name(static_cast<std::size_t>(family_len) + 1u, L'\0');
-    CHECK(SUCCEEDED(tl->GetFontFamilyName(11u, family_name.data(), family_len + 1u, nullptr)));
+    CHECK(SUCCEEDED(tl->GetFontFamilyName(12u, family_name.data(), family_len + 1u, nullptr)));
     family_name.resize(static_cast<std::size_t>(family_len));
     CHECK(family_name == fonts.mono_family_name());
 

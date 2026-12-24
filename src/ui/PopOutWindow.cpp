@@ -848,6 +848,13 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             }
             break;
 
+        case WM_TIMER:
+            if (note_pane_.handle_timer(wparam)) {
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+
         case WM_CTLCOLOREDIT: {
             HDC hdc = reinterpret_cast<HDC>(wparam);
             ::SetTextColor(hdc, coordinator_.theme().palette.text_primary);

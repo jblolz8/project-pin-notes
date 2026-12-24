@@ -121,6 +121,16 @@ struct RegKeyTraits {
     }
 };
 
+struct GlobalMemTraits {
+    static bool is_valid(HGLOBAL handle) noexcept {
+        return handle != nullptr;
+    }
+
+    static void close(HGLOBAL handle) noexcept {
+        ::GlobalFree(handle);
+    }
+};
+
 template <typename T>
 struct CoTaskMemTraits {
     static bool is_valid(T* ptr) noexcept {
@@ -263,6 +273,7 @@ using UniqueHIcon = UniqueWin32Resource<HICON, HIconTraits>;
 using UniqueHMenu = UniqueWin32Resource<HMENU, HMenuTraits>;
 using UniqueHModule = UniqueWin32Resource<HMODULE, HModuleTraits>;
 using UniqueRegKey = UniqueWin32Resource<HKEY, RegKeyTraits>;
+using UniqueGlobalMem = UniqueWin32Resource<HGLOBAL, GlobalMemTraits>;
 using UniqueMemoryDc = UniqueWin32Resource<HDC, MemoryDcTraits>;
 
 template <typename T>

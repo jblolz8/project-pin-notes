@@ -549,19 +549,27 @@ TEST(Slice32_OffscreenRender, RendersMarkdownAndPlainTextTo32bppDibWithoutVisibl
         CHECK(stats.hyperlink_blue > 20u);
         CHECK(stats.quote_bg_or_bar > 100u);
 
-        // Verify checked checkbox contains navy checkmark pixels while unchecked does not.
+        // Verify checked checkbox contains muted checkmark pixels inside its interior while unchecked does not.
         const auto& cb_unchecked = layout.checkbox_targets[0].rect;
         const auto& cb_checked = layout.checkbox_targets[1].rect;
-        const PixelStats unchecked_box = inspect_canvas(
-            canvas, static_cast<int>(cb_unchecked.x), static_cast<int>(cb_unchecked.y),
-            static_cast<int>(std::ceil(cb_unchecked.x + cb_unchecked.width)),
-            static_cast<int>(std::ceil(cb_unchecked.y + cb_unchecked.height)));
-        const PixelStats checked_box = inspect_canvas(
-            canvas, static_cast<int>(cb_checked.x), static_cast<int>(cb_checked.y),
-            static_cast<int>(std::ceil(cb_checked.x + cb_checked.width)),
-            static_cast<int>(std::ceil(cb_checked.y + cb_checked.height)));
-        CHECK_EQ(unchecked_box.checkbox_navy, std::size_t{0});
-        CHECK(checked_box.checkbox_navy > 5u);
+        auto count_interior_marks = [&](const RectDip& box) -> std::size_t {
+            std::size_t count = 0;
+            const int x0 = std::max(0, static_cast<int>(std::floor(box.x)) + 2);
+            const int y0 = std::max(0, static_cast<int>(std::floor(box.y)) + 2);
+            const int x1 = std::min(kWidth, static_cast<int>(std::ceil(box.x + box.width)) - 2);
+            const int y1 = std::min(kHeight, static_cast<int>(std::ceil(box.y + box.height)) - 2);
+            for (int y = y0; y < y1; ++y) {
+                for (int x = x0; x < x1; ++x) {
+                    const auto p = canvas.pixel_at(x, y);
+                    if (p.r < 180 && p.g < 180 && p.b < 180) {
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        };
+        CHECK_EQ(count_interior_marks(cb_unchecked), std::size_t{0});
+        CHECK(count_interior_marks(cb_checked) > 5u);
     }
 
     // 2. PlainText offscreen render (must render ink on white, zero Markdown accents).

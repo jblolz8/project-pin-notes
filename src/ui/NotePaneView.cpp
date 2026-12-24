@@ -1,5 +1,6 @@
 #include "ui/NotePaneView.hpp"
 
+#include "platform/Clipboard.hpp"
 #include "platform/Utf8Win32.hpp"
 
 #include <algorithm>
@@ -16,6 +17,7 @@ constexpr float kScrollbarWidthDip = 16.0f;
 constexpr float kChapterRowHeightDip = 22.0f;
 constexpr float kChapterHeaderHeightDip = 24.0f;
 constexpr float kWheelScrollStepDip = 48.0f;
+constexpr UINT kCodeCopyFeedbackMs = 1200u;
 
 float sanitize_dpi(float dpi_scale) noexcept {
     return (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
@@ -31,6 +33,10 @@ bool is_empty_rect(const RECT& rc) noexcept {
 }
 
 }  // namespace
+
+bool copy_utf8_to_clipboard(HWND owner, std::string_view utf8_text) noexcept {
+    return platform::copy_utf8_to_clipboard(owner, utf8_text);
+}
 
 NotePaneView::~NotePaneView() noexcept {
     destroy();
@@ -72,6 +78,7 @@ bool NotePaneView::create(HWND parent_hwnd,
 }
 
 void NotePaneView::destroy() noexcept {
+    clear_copy_feedback();
     editor_host_.destroy();
     parent_hwnd_ = nullptr;
     dwrite_factory_ = nullptr;
@@ -135,12 +142,23 @@ void NotePaneView::invalidate_layout_cache() noexcept {
     cache_full_content_height_known_ = false;
 }
 
+void NotePaneView::clear_copy_feedback() noexcept {
+    copied_code_block_index_.reset();
+    if (copy_feedback_timer_armed_) {
+        if (parent_hwnd_ != nullptr && ::IsWindow(parent_hwnd_) != FALSE) {
+            ::KillTimer(parent_hwnd_, kCodeCopyFeedbackTimerId);
+        }
+        copy_feedback_timer_armed_ = false;
+    }
+}
+
 void NotePaneView::bind_note(const core::NoteStore& store, core::NoteId note_id) {
     const bool changing_note = (note_id != note_id_);
     note_id_ = note_id;
 
     const core::NoteRecord* rec = store.find(note_id_);
     if (changing_note || rec == nullptr) {
+        clear_copy_feedback();
         if (pressed_button_ != PaneButton::None || dragging_thumb_) {
             pressed_button_ = PaneButton::None;
             dragging_thumb_ = false;
@@ -162,6 +180,11 @@ void NotePaneView::bind_note(const core::NoteStore& store, core::NoteId note_id)
     }
 
     const core::NoteFormat fmt = effective_format(store);
+    if (!changing_note &&
+        (cache_note_id_ != rec->id || cache_content_revision_ != rec->content_revision ||
+         cache_format_ != fmt)) {
+        clear_copy_feedback();
+    }
     if (changing_note) {
         view_scroll_y_dip_ = 0.0f;
         chapters_scroll_y_dip_ = 0.0f;
@@ -221,6 +244,13 @@ void NotePaneView::on_note_store_event(const core::NoteStore& store, const core:
     if (ev.kind == core::NoteEventKind::NoteContentChanged ||
         ev.kind == core::NoteEventKind::NoteMetadataChanged ||
         ev.kind == core::NoteEventKind::NoteReloaded) {
+        const bool doc_identity_changed =
+            cache_note_id_ != rec->id || cache_content_revision_ != rec->content_revision ||
+            cache_format_ != fmt;
+        if (ev.kind == core::NoteEventKind::NoteContentChanged ||
+            ev.kind == core::NoteEventKind::NoteReloaded || doc_identity_changed) {
+            clear_copy_feedback();
+        }
         invalidate_layout_cache();
     }
 
@@ -244,6 +274,7 @@ void NotePaneView::set_edit_mode(const core::NoteStore& store, bool edit_mode) {
     }
     edit_mode_ = edit_mode;
     if (edit_mode_) {
+        clear_copy_feedback();
         const core::NoteFormat fmt = effective_format(store);
         editor_host_.set_monospace(fmt == core::NoteFormat::PlainText);
         (void)editor_host_.load_note(*rec);
@@ -537,6 +568,7 @@ void NotePaneView::ensure_parsed_up_to_date(const core::NoteStore& store) {
 void NotePaneView::ensure_layout_up_to_date(const core::NoteStore& store) {
     const core::NoteRecord* rec = store.find(note_id_);
     if (rec == nullptr) {
+        clear_copy_feedback();
         parsed_doc_ = {};
         view_layout_ = {};
         parsed_valid_ = false;
@@ -550,6 +582,12 @@ void NotePaneView::ensure_layout_up_to_date(const core::NoteStore& store) {
     ensure_parsed_up_to_date(store);
 
     const core::NoteFormat fmt = effective_format(store);
+    const bool doc_identity_changed = cache_note_id_ != rec->id ||
+                                      cache_content_revision_ != rec->content_revision ||
+                                      cache_format_ != fmt;
+    if (doc_identity_changed) {
+        clear_copy_feedback();
+    }
     const int content_w_px = std::max<int>(0, static_cast<int>(content_px_.right - content_px_.left));
     const int content_h_px = std::max<int>(0, static_cast<int>(content_px_.bottom - content_px_.top));
     const float full_w_dip = std::max(64.0f, static_cast<float>(content_w_px) / dpi_scale_);
@@ -963,7 +1001,7 @@ HRESULT NotePaneView::paint(HDC back_dc, ID2D1DCRenderTarget* dc_rt, const core:
                     const float vh_dip =
                         static_cast<float>(view_area_px_.bottom - view_area_px_.top) / dpi_scale_;
                     renderer_.render(dc_rt, view_layout_, core::RectDip{0.0f, 0.0f, vw_dip, vh_dip},
-                                     view_scroll_y_dip_);
+                                     view_scroll_y_dip_, copied_code_block_index_);
                     d2d_hr = dc_rt->EndDraw();
                 }
             }
@@ -987,6 +1025,15 @@ HRESULT NotePaneView::paint(HDC back_dc, ID2D1DCRenderTarget* dc_rt, const core:
 
 bool NotePaneView::handle_command(WPARAM wparam, LPARAM lparam) {
     return editor_host_.handle_command(wparam, lparam);
+}
+
+bool NotePaneView::handle_timer(UINT_PTR timer_id) noexcept {
+    if (timer_id != kCodeCopyFeedbackTimerId) {
+        return false;
+    }
+    const bool had_feedback = copied_code_block_index_.has_value() || copy_feedback_timer_armed_;
+    clear_copy_feedback();
+    return had_feedback;
 }
 
 NotePaneView::PaneButton NotePaneView::hit_pane_button(int x_px, int y_px) const noexcept {
@@ -1068,7 +1115,7 @@ bool NotePaneView::handle_lbutton_down(const core::NoteStore& store, int x_px, i
         return true;
     }
 
-    // View Mode checkbox / hyperlink clicks.
+    // View Mode code copy / checkbox / hyperlink clicks.
     if (!edit_mode_ && layout_valid_ && pt_in_rect(view_area_px_, x_px, y_px)) {
         const core::NoteRecord* rec = store.find(note_id_);
         if (rec == nullptr) {
@@ -1077,6 +1124,27 @@ bool NotePaneView::handle_lbutton_down(const core::NoteStore& store, int x_px, i
         ensure_layout_up_to_date(store);
         const float local_x_dip = static_cast<float>(x_px - view_area_px_.left) / dpi_scale_;
         const float local_y_dip = static_cast<float>(y_px - view_area_px_.top) / dpi_scale_;
+
+        // Code block "Copy" works in all lock modes (including ViewOnly and ReadOnly).
+        if (auto block_idx =
+                hit_test_code_copy(view_layout_, local_x_dip, local_y_dip, view_scroll_y_dip_);
+            block_idx.has_value() && *block_idx < parsed_doc_.blocks.size() &&
+            parsed_doc_.blocks[*block_idx].kind == core::BlockKind::CodeBlock) {
+            const std::string_view code_text(parsed_doc_.blocks[*block_idx].code_text);
+            const bool copied = callbacks_.on_copy_code
+                                    ? callbacks_.on_copy_code(code_text)
+                                    : copy_utf8_to_clipboard(parent_hwnd_, code_text);
+            if (copied) {
+                copied_code_block_index_ = *block_idx;
+                if (parent_hwnd_ != nullptr && ::IsWindow(parent_hwnd_) != FALSE) {
+                    if (::SetTimer(parent_hwnd_, kCodeCopyFeedbackTimerId, kCodeCopyFeedbackMs,
+                                   nullptr) != 0) {
+                        copy_feedback_timer_armed_ = true;
+                    }
+                }
+            }
+            return true;
+        }
 
         if (rec->lock_mode != core::NoteLockMode::ReadOnly) {
             if (auto mark_off =
@@ -1211,7 +1279,9 @@ bool NotePaneView::wants_hand_cursor(const core::NoteStore& store,
             (rec != nullptr && rec->lock_mode != core::NoteLockMode::ReadOnly);
         const float local_x_dip = static_cast<float>(x_px - view_area_px_.left) / dpi_scale_;
         const float local_y_dip = static_cast<float>(y_px - view_area_px_.top) / dpi_scale_;
-        if ((checkboxes_active &&
+        if (hit_test_code_copy(view_layout_, local_x_dip, local_y_dip, view_scroll_y_dip_)
+                .has_value() ||
+            (checkboxes_active &&
              hit_test_checkbox(view_layout_, local_x_dip, local_y_dip, view_scroll_y_dip_)
                  .has_value()) ||
             hit_test_link(view_layout_, local_x_dip, local_y_dip, view_scroll_y_dip_).has_value()) {
@@ -1225,6 +1295,38 @@ std::optional<NotePaneTooltipHit> NotePaneView::hit_test_tooltip(const core::Not
                                                                  int x_px,
                                                                  int y_px) const {
     if (!pt_in_rect(header_px_, x_px, y_px)) {
+        if (!edit_mode_ && layout_valid_ && pt_in_rect(view_area_px_, x_px, y_px)) {
+            const float local_x_dip = static_cast<float>(x_px - view_area_px_.left) / dpi_scale_;
+            const float local_y_dip = static_cast<float>(y_px - view_area_px_.top) / dpi_scale_;
+            if (std::isfinite(local_x_dip) && std::isfinite(local_y_dip) &&
+                std::isfinite(view_scroll_y_dip_)) {
+                const float doc_y = local_y_dip + view_scroll_y_dip_;
+                if (std::isfinite(doc_y)) {
+                    for (const CodeCopyHitTarget& target : view_layout_.code_copy_targets) {
+                        if (!target.rect.empty() && local_x_dip >= target.rect.x &&
+                            local_x_dip < (target.rect.x + target.rect.width) &&
+                            doc_y >= target.rect.y &&
+                            doc_y < (target.rect.y + target.rect.height)) {
+                            const core::RectDip vp_rect{
+                                target.rect.x,
+                                target.rect.y - view_scroll_y_dip_,
+                                target.rect.width,
+                                target.rect.height,
+                            };
+                            RECT anchor = to_win_rect(vp_rect, dpi_scale_);
+                            ::OffsetRect(&anchor, view_area_px_.left, view_area_px_.top);
+                            RECT clipped{};
+                            if (::IntersectRect(&clipped, &anchor, &view_area_px_) == FALSE ||
+                                is_empty_rect(clipped)) {
+                                return std::nullopt;
+                            }
+                            const int zone_id = 200 + static_cast<int>(target.block_index % 700u);
+                            return NotePaneTooltipHit{zone_id, clipped, L"Copy code"};
+                        }
+                    }
+                }
+            }
+        }
         return std::nullopt;
     }
     if (!is_empty_rect(btn_left_panel_px_) && pt_in_rect(btn_left_panel_px_, x_px, y_px)) {

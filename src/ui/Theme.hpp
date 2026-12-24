@@ -56,13 +56,19 @@ struct ThemePalette {
     COLORREF list_bg = RGB(255, 255, 255);               // #FFFFFF list/search control well
     COLORREF text_primary = RGB(0, 0, 0);                // #000000 primary body/UI text
     COLORREF text_muted = RGB(96, 96, 96);               // #606060 secondary/muted text
+    COLORREF text_checked = RGB(122, 122, 122);          // #7A7A7A checked task dimmed text
 
     COLORREF selection_bg = RGB(10, 36, 106);            // #0A246A classic highlight blue
     COLORREF selection_text = RGB(255, 255, 255);        // #FFFFFF text on selection_bg
     COLORREF hyperlink = RGB(0, 0, 238);                 // #0000EE classic hyperlink blue
+    COLORREF hyperlink_checked = RGB(110, 127, 168);     // #6E7FA8 checked task dimmed hyperlink
 
-    COLORREF code_well_bg = RGB(244, 242, 236);          // #F4F2EC inline/fenced code well
+    COLORREF code_well_bg = RGB(244, 242, 236);          // #F4F2EC fenced code well
     COLORREF code_well_border = RGB(160, 160, 160);      // #A0A0A0 subtle code well border
+    COLORREF code_header_bg = RGB(228, 224, 216);        // #E4E0D8 fenced code header bar
+    COLORREF code_header_bg_dimmed = RGB(236, 233, 226); // #ECE9E2 dimmed code header bar
+    COLORREF inline_code_bg = RGB(239, 236, 228);        // #EFECE4 inline code pill fill
+    COLORREF inline_code_border = RGB(207, 203, 192);    // #CFCBC0 inline code pill border
     COLORREF blockquote_bar = RGB(128, 128, 128);        // #808080 blockquote accent stripe
     COLORREF blockquote_bg = RGB(247, 245, 240);         // #F7F5F0 subtle blockquote fill
     COLORREF rule_line = RGB(128, 128, 128);             // #808080 horizontal rule
@@ -79,9 +85,10 @@ struct ThemePalette {
 
 struct TypographyMetrics {
     float base_body_dip = kMinBaseBodyFontDip;  // 16px minimum base body size
-    float code_dip = kMinBaseBodyFontDip;       // 16px inline & fenced code size
+    float code_dip = kMinBaseBodyFontDip;       // 16px fenced code & plain .txt size
+    float inline_code_dip = 14.0f;              // 14px inline backtick code pill size
     float ui_chrome_dip = 12.0f;                // Compact Win98 title bar / chrome controls
-    std::array<float, 6> heading_dips = {28.0f, 24.0f, 20.0f, 18.0f, 17.0f, 16.0f};
+    std::array<float, 6> heading_dips = {24.0f, 20.0f, 18.0f, 17.0f, 16.0f, 16.0f};
 
     constexpr float heading_dip(int level) const noexcept {
         if (level <= 1) {

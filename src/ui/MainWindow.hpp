@@ -149,6 +149,12 @@ private:
     static constexpr std::uint16_t kRenameEditControlId = 1003;
     static constexpr UINT_PTR kFileWatcherDebounceTimerId = 1;
     static constexpr UINT_PTR kFileWatcherRetryTimerId = 2;
+    static_assert(NotePaneView::kCodeCopyFeedbackTimerId != kFileWatcherDebounceTimerId,
+                  "NotePaneView copy-feedback timer collides with FileWatcher debounce timer");
+    static_assert(NotePaneView::kCodeCopyFeedbackTimerId != kFileWatcherRetryTimerId,
+                  "NotePaneView copy-feedback timer collides with FileWatcher retry timer");
+    static_assert(NotePaneView::kCodeCopyFeedbackTimerId != kTempAutoSaveTimerId,
+                  "NotePaneView copy-feedback timer collides with temp auto-save timer");
 
     enum class TitleButtonId : std::size_t {
         LayerNormal = 0,

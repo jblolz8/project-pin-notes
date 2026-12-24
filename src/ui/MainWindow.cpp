@@ -2121,6 +2121,10 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (note_pane_.handle_timer(wparam)) {
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             break;
 
         case WM_DROPFILES:
