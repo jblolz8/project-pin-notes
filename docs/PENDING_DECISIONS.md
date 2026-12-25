@@ -6,4 +6,4 @@ Open creative, visual, UX, and product-direction decisions reserved for human di
 
 ---
 
-_No open decisions — parking lot is currently empty pending Stage 4 Crucible & packaging._
+_No open decisions — parking lot is currently empty pending final v1.0 live playtest & post-v1.0 triage._

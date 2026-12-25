@@ -11,7 +11,7 @@ Staged vertical milestones for building Pin Notes. **`[Foundry Core]`** items ta
 - [x] `[Human Gate]` Initial commit & push to `https://github.com/jblolz8/project-pin-notes`
 
 ## Stage 1 — Headless Core Engine (`src/core/`, Zero Win32 Dependencies)
-- [x] `[Human Gate]` **Stage 1.0 Bootstrap & Pre-Code Plan:** Run **Plan Council** on `src/core/` interfaces, then scaffold `.\build.ps1` (plus optional `CMakeLists.txt`), vendor `md4c`, and verify a `<2s` passing native C++20 unit test build
+- [x] `[Human Gate]` **Stage 1.0 Bootstrap & Pre-Code Plan:** Run **Plan Council** on `src/core/` interfaces, then scaffold `.\build.ps1`, vendor `md4c`, and verify a `<2s` passing native C++20 unit test build
 - [x] `[Foundry Core]` **Slice 1.1 — `NoteStore`:** Shared document model (**Temporary Notes** defaulting to `Untitled N.md`, **Opened Notes** with path deduplication, Clean/Dirty/Missing states, delete/close cascade events, multi-window observer bus)
 - [x] `[Foundry Core]` **Slice 1.2 — `SessionPersistence`:** Atomic UTF-8 `.md` temp-note files + zero-dependency UTF-8 key-value/INI session manifest (round-trip & corruption tests per [ADR-0004](adr/0004-zero-dep-persistence-and-line-endings.md))
 - [x] `[Foundry Core]` **Slice 1.3 — `MarkdownParser`:** `md4c` wrapper for the v1 `.md` subset (skipping parsing for `.txt`), **Chapters Panel** heading extraction (`#`–`######`), and exact byte-offset task-checkbox (`- [ ]` / `- [x]`) toggling preserving `CRLF`/`LF`
@@ -44,7 +44,8 @@ Staged vertical milestones for building Pin Notes. **`[Foundry Core]`** items ta
 - [x] `[OS/UI Verification]` Click-and-drag note reordering within **Temporary Notes** and **Opened Notes** (disabled while Search Bar filter is active, persisted in `session.ini`, zero-churn for View/Edit panes & Pop-Out windows)
 
 ## Stage 4 — Daily-Driver Polish, Pruning, Hardening & Packaging
-- [ ] `[OS/UI Verification]` Exact last-session restore on startup/launch (**Main Window** open vs. **Tray-Resident State**, **Pop-Out Note Windows**, positions, sizes, **Layer Modes**, collapsed **Chapters Panel** states)
-- [ ] `[Human Gate]` **Crucible Council** bloat/abstraction pruning pass (including `DEC-015` cleanup: moving pure `is_safe_hyperlink_url` into `src/core/` and `open_hyperlink` into `src/platform/`) + Release-build RAM/startup profiling against the ~5–15 MB target
-- [ ] `[Foundry Core]` Subsystem hardening pass via Foundry (`strengthen` / `deep`) across persistence, parser/CRLF edge cases, layout hit-testing, and multi-window sync
-- [ ] `[Human Gate]` Release build packaging (`PinNotes.exe` portable binary + bundled `assets/fonts/` + `OFL.txt` + GitHub Release documentation)
+- [x] `[OS/UI Verification]` Exact last-session restore on startup/launch (**Main Window** open vs. **Tray-Resident State**, **Pop-Out Note Windows**, positions, sizes, **Layer Modes**, collapsed Left & **Chapters Panel** states, custom splitter widths, viewer font size, drag-reordered note lists, Lock Modes, Display Names, and one-shot `session.ini.bak` backup)
+- [x] `[Human Gate]` **Crucible Council** bloat/abstraction pruning pass (including `DEC-015` hyperlink boundary relocation into `src/core/TextUtils` & `src/platform/ShellLaunch`, `SessionPersistence` table collapse, and shared `ClassicWindowSurface` extraction fixing Pop-Out DPI font preservation) + Release-build RAM/startup/large-doc profiling ([measured baseline](architecture/overview.md#5-toolchain-verification--release-baseline))
+- [x] `[Foundry Core]` Subsystem hardening pass via Foundry (`strengthen` / `deep`) across persistence, parser/CRLF edge cases, layout/splitter hit-testing, and multi-window sync
+- [x] `[OS/UI Verification]` Release build & portable packaging script (`.\build.ps1 -BuildApp -Release` / `.\build.ps1 -Package` → `build\release\PinNotes-v1.0-win-x64.zip` with `PinNotes.exe`, bundled `assets/fonts/`, `OFL.txt`, `LICENSE`, `README.md`) + `ADR-0005` + final Docs Council audit
+- [ ] `[Human Gate]` Final v1.0 live playtest of `PinNotes-v1.0-win-x64.zip`, git push & GitHub Release tag publish

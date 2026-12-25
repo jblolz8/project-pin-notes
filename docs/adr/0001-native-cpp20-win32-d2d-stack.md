@@ -2,7 +2,7 @@
 
 **Status:** accepted
 
-We will build Pin Notes (`PinNotes.exe`) as a native Windows **C++20** application using **Win32** for window management, **Direct2D/DirectWrite + `md4c`** for Markdown **View Mode**, and Windows' built-in **`RICHEDIT50W` (`Msftedit.dll`)** for **Edit Mode**, compiled locally with MSYS2 UCRT64 `g++ 15.2` via `.\build.ps1` (with an optional `CMakeLists.txt` for MSVC contributors). This meets our hard **~5–15 MB RAM** and instant-startup budget while giving direct, wrapper-free control over borderless chrome, System Tray integration, and `Win+D`-surviving **Desktop-Pinned** Z-order layering.
+We will build Pin Notes (`PinNotes.exe`) as a native Windows **C++20** application using **Win32** for window management, **Direct2D/DirectWrite + `md4c`** for Markdown **View Mode**, and Windows' built-in **`RICHEDIT50W` (`Msftedit.dll`)** for **Edit Mode**, compiled locally with MSYS2 UCRT64 `g++ 15.2` via `.\build.ps1`. This meets our hard **~5–15 MB RAM** and instant-startup budget while giving direct, wrapper-free control over borderless chrome, System Tray integration, and `Win+D`-surviving **Desktop-Pinned** Z-order layering.
 
 ## Considered Options
 

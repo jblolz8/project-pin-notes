@@ -2,6 +2,8 @@
     [switch]$Test,
     [switch]$TestPlatform,
     [switch]$BuildApp,
+    [switch]$Release,
+    [switch]$Package,
     [string]$Filter = "",
     [switch]$Clean
 )
@@ -10,12 +12,21 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = $PSScriptRoot
 $BuildDir = Join-Path $RepoRoot "build"
 $ObjDir = Join-Path $BuildDir "obj"
+$ReleaseObjDir = Join-Path $BuildDir "obj_release"
+
+if ($Package) {
+    $BuildApp = $true
+    $Release = $true
+}
 
 if ($Clean -and (Test-Path $BuildDir)) {
     Remove-Item -Recurse -Force $BuildDir
 }
 
 New-Item -ItemType Directory -Force -Path $ObjDir | Out-Null
+if ($Release) {
+    New-Item -ItemType Directory -Force -Path $ReleaseObjDir | Out-Null
+}
 
 # 1. Header-hygiene check: zero Win32 / Direct2D / DirectWrite / std::filesystem includes in src/core/ and tests/
 $ForbiddenPattern = '#\s*include\s*[<"](windows|d2d1|dwrite|d3d11|filesystem|richedit|commctrl|shellapi|shlobj)'
@@ -66,15 +77,16 @@ function Test-ObjStale {
 function Build-ObjectBatch {
     param(
         [string[]]$CppFiles,
-        [string[]]$CompileFlags
+        [string[]]$CompileFlags,
+        [string]$TargetObjDir = $ObjDir
     )
     $ResultObjs = @()
     $CompiledAny = $false
     foreach ($Cpp in $CppFiles) {
         $Rel = $Cpp.Substring($RepoRoot.Length + 1)
         $SafeName = ($Rel -replace '[\\/:\s]', '_')
-        $ObjPath = Join-Path $ObjDir "$SafeName.o"
-        $DepPath = Join-Path $ObjDir "$SafeName.d"
+        $ObjPath = Join-Path $TargetObjDir "$SafeName.o"
+        $DepPath = Join-Path $TargetObjDir "$SafeName.d"
         $ResultObjs += $ObjPath
 
         if (Test-ObjStale -SrcPath $Cpp -ObjPath $ObjPath -DepPath $DepPath) {
@@ -228,7 +240,7 @@ if ($TestPlatform) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-# 6. Native Windows application target (-BuildApp -> build/PinNotes.exe)
+# 6. Native Windows application target (-BuildApp -> build/PinNotes.exe; -Release strips & GC-sections into build/obj_release)
 if ($BuildApp) {
     $MainCpp = Join-Path $RepoRoot "src\main.cpp"
     if (-not (Test-Path $MainCpp)) {
@@ -236,12 +248,14 @@ if ($BuildApp) {
         exit 1
     }
 
+    $AppObjDir = if ($Release) { $ReleaseObjDir } else { $ObjDir }
+
     # Compile Windows DPI manifest and icon resources via windres
     $AppRc = Join-Path $RepoRoot "src\app.rc"
     $ResourceH = Join-Path $RepoRoot "src\resource.h"
     $Manifest = Join-Path $RepoRoot "src\pin_notes.manifest"
     $AppIcon = Join-Path $RepoRoot "assets\icons\pin_notes.ico"
-    $AppResObj = Join-Path $ObjDir "app.res.o"
+    $AppResObj = Join-Path $AppObjDir "app.res.o"
     $NeedRes = -not (Test-Path $AppResObj)
     if (-not $NeedRes) {
         $ResTime = (Get-Item $AppResObj).LastWriteTimeUtc
@@ -260,6 +274,36 @@ if ($BuildApp) {
         }
     }
 
+    $AppCoreObjs = $SharedCoreObjs
+    $AppCoreChanged = $SharedCoreChanged
+    $AppCompileFlags = $Win32Flags
+    $AppLinkFlags = @("-mwindows", "-municode") + $Win32Libs
+
+    if ($Release) {
+        $RelMd4cObj = Join-Path $ReleaseObjDir "md4c.o"
+        $NeedRelMd4c = -not (Test-Path $RelMd4cObj)
+        if (-not $NeedRelMd4c) {
+            $ObjTime = (Get-Item $RelMd4cObj).LastWriteTimeUtc
+            if (((Get-Item $Md4cC).LastWriteTimeUtc -gt $ObjTime) -or ((Get-Item $Md4cH).LastWriteTimeUtc -gt $ObjTime)) {
+                $NeedRelMd4c = $true
+            }
+        }
+        if ($NeedRelMd4c) {
+            & gcc -std=c11 -O2 -DNDEBUG -ffunction-sections -fdata-sections -I $Md4cDir -c $Md4cC -o $RelMd4cObj
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "Failed to compile Release third_party/md4c/md4c.c"
+                exit $LASTEXITCODE
+            }
+        }
+
+        $RelExtraFlags = @("-DNDEBUG", "-ffunction-sections", "-fdata-sections", "-fno-rtti")
+        $RelCoreBatch = Build-ObjectBatch -CppFiles $CoreCpp -CompileFlags ($CoreFlags + $RelExtraFlags) -TargetObjDir $ReleaseObjDir
+        $AppCoreObjs = @($RelMd4cObj) + $RelCoreBatch.Objects
+        $AppCoreChanged = $NeedRelMd4c -or $RelCoreBatch.CompiledAny
+        $AppCompileFlags = $Win32Flags + $RelExtraFlags
+        $AppLinkFlags = @("-mwindows", "-municode", "-s", "-Wl,--gc-sections") + $Win32Libs
+    }
+
     $AppSrcCpp = @($MainCpp)
     $PlatformDir = Join-Path $RepoRoot "src\platform"
     $UiDir = Join-Path $RepoRoot "src\ui"
@@ -270,9 +314,48 @@ if ($BuildApp) {
         $AppSrcCpp += @(Get-ChildItem -Path $UiDir -Recurse -File -Filter *.cpp | ForEach-Object { $_.FullName })
     }
 
-    $AppBatch = Build-ObjectBatch -CppFiles $AppSrcCpp -CompileFlags $Win32Flags
+    $AppBatch = Build-ObjectBatch -CppFiles $AppSrcCpp -CompileFlags $AppCompileFlags -TargetObjDir $AppObjDir
     $AppExe = Join-Path $BuildDir "PinNotes.exe"
-    $AppLinkFlags = @("-mwindows", "-municode") + $Win32Libs
-    Invoke-LinkIfNeeded -ObjFiles ($SharedCoreObjs + $AppBatch.Objects + @($AppResObj)) -OutExe $AppExe -ExtraLinkFlags $AppLinkFlags -ForceLink ($SharedCoreChanged -or $AppBatch.CompiledAny -or $NeedRes)
-    Write-Output "Built $AppExe"
+    $FlavorMarker = Join-Path $BuildDir ".pin_notes_flavor"
+    $TargetFlavor = if ($Release) { "release" } else { "default" }
+    $PrevFlavor = if (Test-Path $FlavorMarker) { (Get-Content -Raw $FlavorMarker).Trim() } else { "" }
+    $FlavorChanged = ($PrevFlavor -ne $TargetFlavor)
+
+    Invoke-LinkIfNeeded -ObjFiles ($AppCoreObjs + $AppBatch.Objects + @($AppResObj)) -OutExe $AppExe -ExtraLinkFlags $AppLinkFlags -ForceLink ($AppCoreChanged -or $AppBatch.CompiledAny -or $NeedRes -or $FlavorChanged)
+    Set-Content -Path $FlavorMarker -Value $TargetFlavor -NoNewline
+    $ModeLabel = if ($Release) { "Release" } else { "Default" }
+    Write-Output "Built $AppExe ($ModeLabel)"
+}
+
+# 7. Portable Release archive (-Package -> build/release/PinNotes-v1.0-win-x64.zip)
+if ($Package) {
+    $AppExe = Join-Path $BuildDir "PinNotes.exe"
+    $ReleaseDir = Join-Path $BuildDir "release"
+    $StageDir = Join-Path $ReleaseDir "staging"
+    $ZipPath = Join-Path $ReleaseDir "PinNotes-v1.0-win-x64.zip"
+
+    if (Test-Path $StageDir) {
+        Remove-Item -Recurse -Force $StageDir
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "assets\fonts") | Out-Null
+
+    Copy-Item -Path $AppExe -Destination (Join-Path $StageDir "PinNotes.exe") -Force
+    $FontFiles = @(Get-ChildItem -Path (Join-Path $RepoRoot "assets\fonts") -File -Filter *.ttf)
+    if ($FontFiles.Count -eq 0) {
+        Write-Error "No bundled .ttf fonts found under assets/fonts/"
+        exit 1
+    }
+    foreach ($Font in $FontFiles) {
+        Copy-Item -Path $Font.FullName -Destination (Join-Path $StageDir "assets\fonts\$($Font.Name)") -Force
+    }
+    Copy-Item -Path (Join-Path $RepoRoot "assets\fonts\OFL.txt") -Destination (Join-Path $StageDir "assets\fonts\OFL.txt") -Force
+    Copy-Item -Path (Join-Path $RepoRoot "LICENSE") -Destination (Join-Path $StageDir "LICENSE") -Force
+    Copy-Item -Path (Join-Path $RepoRoot "README.md") -Destination (Join-Path $StageDir "README.md") -Force
+
+    if (Test-Path $ZipPath) {
+        Remove-Item -Force $ZipPath
+    }
+    Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal -Force
+    Remove-Item -Recurse -Force $StageDir
+    Write-Output "Packaged $ZipPath"
 }
