@@ -185,26 +185,42 @@ int compute_splitter_drag_width_dip(int client_width_px,
                                     int max_width_dip) noexcept {
     const int lo = std::min(min_width_dip, max_width_dip);
     const int hi = std::max(min_width_dip, max_width_dip);
-    if (client_width_px <= 0 || !std::isfinite(dpi_scale) || dpi_scale <= 0.0f) {
+    if (client_width_px <= 0 || !std::isfinite(dpi_scale) || dpi_scale <= 0.0f ||
+        !std::isfinite(sign)) {
         return std::clamp(start_width_dip, lo, hi);
     }
+    const double scale = static_cast<double>(dpi_scale);
     const Win98ChromeMetrics cm = win98_chrome_metrics(maximized);
-    const float inner_w_dip =
-        std::max(0.0f, static_cast<float>(client_width_px) / dpi_scale -
-                           cm.outer_inset_dip * 2.0f);
-    const float split_w = default_win98_theme().splitter_thickness_dip;
-    const float min_mid_w = core::LayoutMetrics{}.min_middle_width;
-    const float other_w =
+    const double inner_w_dip =
+        std::max(0.0, static_cast<double>(client_width_px) / scale -
+                          static_cast<double>(cm.outer_inset_dip) * 2.0);
+    const double split_w = static_cast<double>(default_win98_theme().splitter_thickness_dip);
+    const double min_mid_w = static_cast<double>(core::LayoutMetrics{}.min_middle_width);
+    const double other_w =
         (std::isfinite(other_panel_plus_splitter_dip) && other_panel_plus_splitter_dip > 0.0f)
-            ? other_panel_plus_splitter_dip
-            : 0.0f;
-    const int max_avail =
-        static_cast<int>(std::floor(inner_w_dip - min_mid_w - split_w - other_w));
-    const int max_allowed = std::clamp(max_avail, lo, hi);
-    const float delta_dip = static_cast<float>(current_x_px - start_x_px) / dpi_scale;
-    const int candidate =
-        static_cast<int>(std::lround(static_cast<float>(start_width_dip) + sign * delta_dip));
-    return std::clamp(candidate, lo, max_allowed);
+            ? static_cast<double>(other_panel_plus_splitter_dip)
+            : 0.0;
+    const double raw_max_avail = inner_w_dip - min_mid_w - split_w - other_w;
+    const double lo_d = static_cast<double>(lo);
+    const double hi_d = static_cast<double>(hi);
+    const double max_allowed_d = std::isfinite(raw_max_avail)
+                                     ? std::clamp(std::floor(raw_max_avail), lo_d, hi_d)
+                                     : ((raw_max_avail > 0.0) ? hi_d : lo_d);
+    const int max_allowed = static_cast<int>(max_allowed_d);
+
+    const double delta_px =
+        static_cast<double>(current_x_px) - static_cast<double>(start_x_px);
+    const double delta_dip = delta_px / scale;
+    const double raw_candidate =
+        static_cast<double>(start_width_dip) + static_cast<double>(sign) * delta_dip;
+    if (!std::isfinite(raw_candidate)) {
+        if (std::isnan(raw_candidate)) {
+            return std::clamp(start_width_dip, lo, max_allowed);
+        }
+        return (raw_candidate > 0.0) ? max_allowed : lo;
+    }
+    const double clamped_candidate = std::clamp(std::round(raw_candidate), lo_d, max_allowed_d);
+    return static_cast<int>(clamped_candidate);
 }
 
 std::array<ClassicCaptionButtonSpec, 6> compute_win98_caption_buttons(

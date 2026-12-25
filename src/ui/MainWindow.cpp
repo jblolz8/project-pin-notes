@@ -580,6 +580,13 @@ void MainWindow::handle_store_event(const core::NoteEvent& ev) {
         }
         return;
     }
+    if (ev.kind == core::NoteEventKind::NoteAdded ||
+        ev.kind == core::NoteEventKind::NoteDeleted ||
+        ev.kind == core::NoteEventKind::NoteClosed) {
+        if (rename_edit_ != nullptr || renaming_note_id_ != core::kInvalidNoteId) {
+            commit_inline_rename(false);
+        }
+    }
     if (note_drag_.phase != NoteDragPhase::None &&
         (ev.kind == core::NoteEventKind::NoteAdded ||
          ev.kind == core::NoteEventKind::NoteDeleted ||
@@ -616,17 +623,25 @@ void MainWindow::handle_store_event(const core::NoteEvent& ev) {
 }
 
 void MainWindow::select_note(core::NoteId id) {
+    select_note_internal(id, true);
+}
+
+void MainWindow::select_note_internal(core::NoteId id, bool persist_manifest) {
     if (id != core::kInvalidNoteId && coordinator_.store().find(id) == nullptr) {
         return;
     }
     commit_inline_rename(false);
     info_tip_.hide();
+    const core::NoteId prev_active = coordinator_.active_note_id();
     coordinator_.set_active_note_id(id);
     note_pane_.bind_note(coordinator_.store(), id);
     update_window_title();
     if (hwnd_ != nullptr) {
         recompute_layout(true);
         ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    if (persist_manifest && id != prev_active) {
+        (void)coordinator_.save_manifest_only();
     }
 }
 
@@ -673,17 +688,28 @@ void MainWindow::restore_or_focus() {
                 layer_manager_.set_visible(hwnd_visible);
                 (void)layer_manager_.apply_mode(core::LayerMode::DesktopPinned);
             }
-            ::ShowWindow(hwnd_, show_cmd);
-            layer_manager_.set_visible(::IsWindowVisible(hwnd_) != FALSE);
-            ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
-                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            if (dialog_hooks_.on_show_window) {
+                dialog_hooks_.on_show_window(hwnd_, show_cmd);
+                layer_manager_.set_visible(true);
+            } else {
+                ::ShowWindow(hwnd_, show_cmd);
+                layer_manager_.set_visible(::IsWindowVisible(hwnd_) != FALSE);
+                ::SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
         } else {
+            const int show_cmd = ::IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW;
             layer_manager_.set_visible(true);
-            ::ShowWindow(hwnd_, ::IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
-            ::SetForegroundWindow(hwnd_);
+            if (dialog_hooks_.on_show_window) {
+                dialog_hooks_.on_show_window(hwnd_, show_cmd);
+            } else {
+                ::ShowWindow(hwnd_, show_cmd);
+                ::SetForegroundWindow(hwnd_);
+            }
         }
         recompute_layout(true);
         ::InvalidateRect(hwnd_, nullptr, FALSE);
+        (void)coordinator_.save_manifest_only();
         return;
     }
 
@@ -770,8 +796,7 @@ void MainWindow::apply_tray_layer_mode(core::LayerMode target) {
 
     recompute_layout(true);
     ::InvalidateRect(hwnd_, nullptr, FALSE);
-    coordinator_.cache_main_window_state(capture_window_state());
-    (void)coordinator_.save_session_manifest();
+    (void)coordinator_.save_manifest_only();
 }
 
 bool MainWindow::request_quit() {
@@ -858,7 +883,9 @@ platform::UniqueHMenu MainWindow::build_view_menu() const {
 
 core::MainWindowState MainWindow::capture_window_state() const noexcept {
     core::MainWindowState st{};
-    st.visible = (hwnd_ != nullptr && ::IsWindowVisible(hwnd_) != FALSE);
+    st.visible = (hwnd_ != nullptr &&
+                  (::IsWindowVisible(hwnd_) != FALSE ||
+                   (static_cast<bool>(dialog_hooks_.on_show_window) && layer_manager_.visible())));
     st.layer = layer_manager_.requested_layer();
     st.bounds = (hwnd_ != nullptr) ? capture_normal_window_bounds(hwnd_) : core::WindowBounds{};
     st.chapters_collapsed = note_pane_.chapters_collapsed();
@@ -894,9 +921,10 @@ void MainWindow::set_left_panel_collapsed(bool collapsed) {
     if (hwnd_ != nullptr) {
         recompute_layout(true);
         ::InvalidateRect(hwnd_, nullptr, FALSE);
+    } else {
+        coordinator_.cache_main_window_state(capture_window_state());
     }
-    coordinator_.cache_main_window_state(capture_window_state());
-    (void)coordinator_.save_session_manifest();
+    (void)coordinator_.save_manifest_only();
 }
 
 void MainWindow::toggle_left_panel() {
@@ -1209,6 +1237,7 @@ int MainWindow::hit_title_button(int x_px, int y_px) const noexcept {
 }
 
 void MainWindow::trigger_title_button(TitleButtonId id) {
+    const core::LayerMode prev_layer = layer_manager_.requested_layer();
     switch (id) {
         case TitleButtonId::LayerNormal:
             (void)layer_manager_.apply_mode(core::LayerMode::Normal);
@@ -1233,6 +1262,9 @@ void MainWindow::trigger_title_button(TitleButtonId id) {
     }
     recompute_layout(true);
     ::InvalidateRect(hwnd_, nullptr, FALSE);
+    if (layer_manager_.requested_layer() != prev_layer) {
+        (void)coordinator_.save_manifest_only();
+    }
 }
 
 const MainWindow::ListRowHit* MainWindow::hit_list_row(int x_px, int y_px) const noexcept {
@@ -2018,10 +2050,15 @@ bool MainWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
                     search_bar_.focus_and_select_all();
                 }
                 return true;
-            case VK_OEM_5:  // Ctrl+\ toggles Chapters Panel on .md notes only.
+            case VK_OEM_5: {  // Ctrl+\ toggles Chapters Panel on .md notes only.
                 info_tip_.hide();
+                const bool prev_chapters = note_pane_.chapters_collapsed();
                 note_pane_.toggle_chapters_collapsed(coordinator_.store());
+                if (note_pane_.chapters_collapsed() != prev_chapters) {
+                    (void)coordinator_.save_manifest_only();
+                }
                 return true;
+            }
             default:
                 return false;
         }
@@ -2033,10 +2070,14 @@ bool MainWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
     }
     if (vk == 'L') {
         info_tip_.hide();
+        const core::LayerMode prev_layer = layer_manager_.requested_layer();
         (void)layer_manager_.cycle_mode();
         recompute_layout(true);
         if (hwnd_ != nullptr) {
             ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        if (layer_manager_.requested_layer() != prev_layer) {
+            (void)coordinator_.save_manifest_only();
         }
         return true;
     }
@@ -2142,6 +2183,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     (void)coordinator_.flush_pending_temp_saves();
                     layer_manager_.set_visible(false);
                     ::ShowWindow(hwnd, SW_HIDE);
+                    (void)coordinator_.save_manifest_only();
                     return 0;
                 }
                 (void)request_quit();
@@ -2153,6 +2195,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case WM_ENDSESSION:
             if (wparam != FALSE) {
                 (void)coordinator_.flush_pending_temp_saves();
+                (void)coordinator_.save_session_manifest();
             }
             return 0;
 
@@ -2297,6 +2340,11 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 surface_.trim_back_buffer_if_oversized(static_cast<int>(cr.right - cr.left),
                                                        static_cast<int>(cr.bottom - cr.top));
             }
+            const core::WindowBounds cur_bounds = capture_normal_window_bounds(hwnd);
+            if (!coordinator_.last_saved_main_bounds().has_value() ||
+                cur_bounds != *coordinator_.last_saved_main_bounds()) {
+                (void)coordinator_.save_manifest_only();
+            }
             ::InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -2356,8 +2404,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     left_panel_width_dip_ = core::kDefaultLeftPanelWidthDip;
                     recompute_layout(true);
                     ::InvalidateRect(hwnd, nullptr, FALSE);
-                    coordinator_.cache_main_window_state(capture_window_state());
-                    (void)coordinator_.save_session_manifest();
+                    (void)coordinator_.save_manifest_only();
                 }
                 return 0;
             }
@@ -2367,8 +2414,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     chapters_panel_width_dip_ = core::kDefaultChaptersPanelWidthDip;
                     recompute_layout(true);
                     ::InvalidateRect(hwnd, nullptr, FALSE);
-                    coordinator_.cache_main_window_state(capture_window_state());
-                    (void)coordinator_.save_session_manifest();
+                    (void)coordinator_.save_manifest_only();
                 }
                 return 0;
             }
@@ -2431,16 +2477,21 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             }
             if (const ListRowHit* row = hit_list_row(x, y); row != nullptr) {
                 const ListRowHit hit = *row;
-                if (hit.note_id != coordinator_.active_note_id() ||
-                    note_pane_.note_id() != hit.note_id) {
-                    select_note(hit.note_id);
-                }
                 const std::vector<core::NoteId>& section_ids =
                     hit.is_temp ? filtered_temp_ids_ : filtered_opened_ids_;
-                if (!was_renaming && search_query_utf8_.empty() && rename_edit_ == nullptr &&
-                    renaming_note_id_ == core::kInvalidNoteId && section_ids.size() > 1u &&
-                    hit.index_within_kind < section_ids.size() &&
-                    section_ids[hit.index_within_kind] == hit.note_id) {
+                const bool can_start_drag = !was_renaming && search_query_utf8_.empty() &&
+                                            rename_edit_ == nullptr &&
+                                            renaming_note_id_ == core::kInvalidNoteId &&
+                                            section_ids.size() > 1u &&
+                                            hit.index_within_kind < section_ids.size() &&
+                                            section_ids[hit.index_within_kind] == hit.note_id;
+                const core::NoteId prev_active = coordinator_.active_note_id();
+                if (hit.note_id != prev_active || note_pane_.note_id() != hit.note_id) {
+                    // Defer manifest persistence until mouse-up when a drag may begin so a reorder
+                    // writes once and a no-op drag writes zero times.
+                    select_note_internal(hit.note_id, !can_start_drag);
+                }
+                if (can_start_drag) {
                     note_drag_ = NoteDragState{};
                     note_drag_.phase = NoteDragPhase::Pending;
                     note_drag_.note_id = hit.note_id;
@@ -2449,6 +2500,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     note_drag_.source_index = hit.index_within_kind;
                     note_drag_.start_x_px = x;
                     note_drag_.start_y_px = y;
+                    note_drag_.selection_changed_on_down = (hit.note_id != prev_active);
                 }
                 return 0;
             }
@@ -2557,8 +2609,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                                             ? left_panel_width_dip_
                                             : chapters_panel_width_dip_;
                 if (final_width != prev_width) {
-                    coordinator_.cache_main_window_state(capture_window_state());
-                    (void)coordinator_.save_session_manifest();
+                    (void)coordinator_.save_manifest_only();
                 }
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
@@ -2605,7 +2656,11 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 return 0;
             }
             if (note_drag_.phase == NoteDragPhase::Pending) {
+                const bool should_save = note_drag_.selection_changed_on_down;
                 note_drag_ = NoteDragState{};
+                if (should_save) {
+                    (void)coordinator_.save_manifest_only();
+                }
                 return 0;
             }
             if (note_drag_.phase == NoteDragPhase::Active) {
@@ -2619,13 +2674,17 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 if (!final_target.is_no_op && search_query_utf8_.empty() &&
                     coordinator_.store().reorder_note(dragged_id,
                                                       final_target.target_index_within_kind)) {
-                    (void)coordinator_.save_session_manifest();
+                    (void)coordinator_.save_manifest_only();
                 } else if (!is_empty_rect(left_list_px_)) {
                     ::InvalidateRect(hwnd, &left_list_px_, FALSE);
                 }
                 return 0;
             }
+            const bool prev_chapters = note_pane_.chapters_collapsed();
             if (note_pane_.handle_lbutton_up(coordinator_.store(), x, y)) {
+                if (note_pane_.chapters_collapsed() != prev_chapters) {
+                    (void)coordinator_.save_manifest_only();
+                }
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }

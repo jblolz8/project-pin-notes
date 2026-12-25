@@ -213,6 +213,7 @@ private:
         std::size_t source_index = 0;
         int start_x_px = 0;
         int start_y_px = 0;
+        bool selection_changed_on_down = false;
         NoteReorderTarget target{};
     };
 
@@ -249,6 +250,7 @@ private:
     void update_splitter_drag(int x_px);
     bool abort_splitter_drag_state() noexcept;
     void cancel_splitter_drag();
+    void select_note_internal(core::NoteId id, bool persist_manifest);
     void update_note_drag_target(int pointer_y_px);
     void cancel_note_drag() noexcept;
     void navigate_filtered_notes(int delta);

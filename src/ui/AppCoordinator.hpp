@@ -151,7 +151,11 @@ public:
 
     core::SessionSnapshot build_session_snapshot() const;
     core::SessionSaveResult save_session_manifest();
+    core::SessionSaveResult save_manifest_only();
     void cache_main_window_state(core::MainWindowState state) noexcept;
+    const std::optional<core::WindowBounds>& last_saved_main_bounds() const noexcept {
+        return last_saved_main_bounds_;
+    }
 
     // Centralized mutating note & filesystem side effects.
     core::NoteId create_temporary_note();
@@ -254,6 +258,7 @@ private:
     void erase_pending_popout_state(core::NoteId id) noexcept;
     void erase_popout_order(core::NoteId id) noexcept;
     std::vector<core::PopOutWindowState> collect_live_popout_states() const;
+    core::SessionSnapshot build_session_snapshot_impl(bool include_temp_bodies) const;
 
     CoordinatorServices services_{};
     core::NoteStore store_{};
@@ -283,7 +288,9 @@ private:
     std::unordered_set<std::string> pending_retry_keys_{};
     std::unordered_set<core::NoteId> pending_temp_saves_{};
     bool pending_manifest_backup_ = false;
+    bool full_temp_flush_needed_ = false;
     std::optional<std::string> pending_manifest_backup_bytes_{};
+    std::optional<core::WindowBounds> last_saved_main_bounds_{};
 };
 
 }  // namespace pin_notes::ui

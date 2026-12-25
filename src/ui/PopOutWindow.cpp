@@ -128,6 +128,7 @@ bool PopOutWindow::create(HINSTANCE instance,
         note_id_ = core::kInvalidNoteId;
         return false;
     }
+    last_bounds_ = capture_normal_window_bounds(hwnd_);
 
     ::SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(class_big));
     ::SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(class_small));
@@ -551,6 +552,7 @@ void PopOutWindow::trigger_title_button(TitleButtonId id) {
     if (hwnd_ == nullptr) {
         return;
     }
+    const core::LayerMode prev_layer = layer_manager_.requested_layer();
     switch (id) {
         case TitleButtonId::LayerNormal:
             (void)layer_manager_.apply_mode(core::LayerMode::Normal);
@@ -575,6 +577,9 @@ void PopOutWindow::trigger_title_button(TitleButtonId id) {
     }
     recompute_layout(true);
     ::InvalidateRect(hwnd_, nullptr, FALSE);
+    if (layer_manager_.requested_layer() != prev_layer) {
+        (void)coordinator_.save_manifest_only();
+    }
 }
 
 void PopOutWindow::request_close() {
@@ -654,10 +659,15 @@ bool PopOutWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                 }
                 return true;
-            case VK_OEM_5:  // Ctrl+\ toggles Chapters Panel on .md notes only.
+            case VK_OEM_5: {  // Ctrl+\ toggles Chapters Panel on .md notes only.
                 info_tip_.hide();
+                const bool prev_chapters = note_pane_.chapters_collapsed();
                 note_pane_.toggle_chapters_collapsed(coordinator_.store());
+                if (note_pane_.chapters_collapsed() != prev_chapters) {
+                    (void)coordinator_.save_manifest_only();
+                }
                 return true;
+            }
             default:
                 return false;
         }
@@ -669,10 +679,14 @@ bool PopOutWindow::handle_shortcut(WPARAM vk, bool ctrl, bool shift) {
     }
     if (vk == 'L') {
         info_tip_.hide();
+        const core::LayerMode prev_layer = layer_manager_.requested_layer();
         (void)layer_manager_.cycle_mode();
         recompute_layout(true);
         if (hwnd_ != nullptr) {
             ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        if (layer_manager_.requested_layer() != prev_layer) {
+            (void)coordinator_.save_manifest_only();
         }
         return true;
     }
@@ -716,6 +730,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         case WM_ENDSESSION:
             if (wparam != FALSE) {
                 (void)coordinator_.flush_pending_temp_saves();
+                (void)coordinator_.save_session_manifest();
             }
             return 0;
 
@@ -826,6 +841,11 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 surface_.trim_back_buffer_if_oversized(static_cast<int>(cr.right - cr.left),
                                                        static_cast<int>(cr.bottom - cr.top));
             }
+            const core::WindowBounds cur_bounds = capture_normal_window_bounds(hwnd);
+            if (cur_bounds != last_bounds_) {
+                last_bounds_ = cur_bounds;
+                (void)coordinator_.save_manifest_only();
+            }
             ::InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -875,7 +895,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                     chapters_panel_width_dip_ = core::kDefaultChaptersPanelWidthDip;
                     recompute_layout(true);
                     ::InvalidateRect(hwnd, nullptr, FALSE);
-                    (void)coordinator_.save_session_manifest();
+                    (void)coordinator_.save_manifest_only();
                 }
                 return 0;
             }
@@ -957,7 +977,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 }
                 recompute_layout(true);
                 if (chapters_panel_width_dip_ != prev_width) {
-                    (void)coordinator_.save_session_manifest();
+                    (void)coordinator_.save_manifest_only();
                 }
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
@@ -973,7 +993,11 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 }
                 return 0;
             }
+            const bool prev_chapters = note_pane_.chapters_collapsed();
             if (note_pane_.handle_lbutton_up(coordinator_.store(), x, y)) {
+                if (note_pane_.chapters_collapsed() != prev_chapters) {
+                    (void)coordinator_.save_manifest_only();
+                }
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }

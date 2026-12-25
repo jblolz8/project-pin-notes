@@ -327,6 +327,9 @@ std::string canonicalize_windows_path_key_utf8(std::string_view path) {
             ++idx;
         }
         const std::string_view server(norm.data() + server_start, idx - server_start);
+        if (server.empty()) {
+            return {};
+        }
         while (idx < norm.size() && norm[idx] == '\\') {
             ++idx;
         }

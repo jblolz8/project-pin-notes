@@ -160,6 +160,9 @@ std::optional<std::string> unescape_manifest_value(std::string_view raw) {
     out.reserve(raw.size());
     for (std::size_t i = 0; i < raw.size(); ++i) {
         const char c = raw[i];
+        if (c == '\r') {
+            return std::nullopt;  // Raw unescaped CR
+        }
         if (c != '\\') {
             out.push_back(c);
             continue;

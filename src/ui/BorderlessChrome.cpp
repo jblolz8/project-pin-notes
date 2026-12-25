@@ -132,11 +132,31 @@ core::WindowBounds capture_normal_window_bounds(HWND hwnd) noexcept {
         return core::WindowBounds{};
     }
 
+    RECT normal_rc = wp.rcNormalPosition;
+    if ((::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0) {
+        // GetWindowPlacement returns workspace coordinates for non-WS_EX_TOOLWINDOW
+        // top-level windows, whereas CreateWindowExW expects screen coordinates.
+        HMONITOR mon = ::MonitorFromRect(&normal_rc, MONITOR_DEFAULTTONEAREST);
+        if (mon == nullptr) {
+            mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        }
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon != nullptr && ::GetMonitorInfoW(mon, &mi) != FALSE) {
+            const LONG dx = mi.rcWork.left - mi.rcMonitor.left;
+            const LONG dy = mi.rcWork.top - mi.rcMonitor.top;
+            normal_rc.left += dx;
+            normal_rc.right += dx;
+            normal_rc.top += dy;
+            normal_rc.bottom += dy;
+        }
+    }
+
     return core::WindowBounds{
-        static_cast<int>(wp.rcNormalPosition.left),
-        static_cast<int>(wp.rcNormalPosition.top),
-        static_cast<int>(wp.rcNormalPosition.right - wp.rcNormalPosition.left),
-        static_cast<int>(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top),
+        static_cast<int>(normal_rc.left),
+        static_cast<int>(normal_rc.top),
+        static_cast<int>(normal_rc.right - normal_rc.left),
+        static_cast<int>(normal_rc.bottom - normal_rc.top),
     };
 }
 
