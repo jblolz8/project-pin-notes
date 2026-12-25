@@ -7,6 +7,7 @@
 #include "platform/Win32Handles.hpp"
 #include "platform/WindowLayerManager.hpp"
 #include "ui/ClassicInfoTip.hpp"
+#include "ui/ClassicWindowSurface.hpp"
 #include "ui/NoteListDrag.hpp"
 #include "ui/NotePaneView.hpp"
 #include "ui/SearchBar.hpp"
@@ -127,6 +128,7 @@ public:
     const SearchBar& search_bar() const noexcept { return search_bar_; }
     ClassicInfoTip& info_tip() noexcept { return info_tip_; }
     const ClassicInfoTip& info_tip() const noexcept { return info_tip_; }
+    const ClassicWindowSurface& surface() const noexcept { return surface_; }
     HWND rename_edit_hwnd() const noexcept { return rename_edit_; }
     core::NoteId renaming_note_id() const noexcept { return renaming_note_id_; }
     core::LayerMode layer_mode() const noexcept { return layer_manager_.requested_layer(); }
@@ -230,20 +232,12 @@ private:
     LRESULT wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 
     void rebuild_gdi_resources(float dpi_scale) noexcept;
-    void reload_titlebar_icon(float dpi_scale) noexcept;
-    bool ensure_back_buffer(HDC ref_dc, int width, int height) noexcept;
-    void release_back_buffer() noexcept;
-    void ensure_dc_render_target() noexcept;
 
     void recompute_layout(bool defer_children, bool rebuild_view_layout = true);
     void recompute_left_panel_layout(float scale);
     void refresh_filtered_lists();
     void handle_store_event(const core::NoteEvent& ev);
 
-    void paint_title_bar(HDC dc,
-                         const core::MainWindowLayout& layout,
-                         float scale,
-                         bool zoomed) const noexcept;
     void paint_left_panel(HDC dc,
                           const core::MainWindowLayout& layout,
                           float scale) const noexcept;
@@ -292,10 +286,6 @@ private:
     core::NoteId renaming_note_id_ = core::kInvalidNoteId;
     bool renaming_display_alias_ = false;
     std::wstring cached_caption_{L"Pin Notes"};
-
-    HICON fallback_small_icon_ = nullptr;
-    platform::UniqueHIcon titlebar_icon_{};
-    int titlebar_icon_px_ = 16;
 
     UINT taskbar_created_msg_ = 0;
     UINT single_instance_wakeup_msg_ = 0;
@@ -353,24 +343,7 @@ private:
     std::optional<platform::FileWatcherStatus> watcher_status_override_{};
     MainWindowDialogHooks dialog_hooks_{};
 
-    platform::UniqueComPtr<ID2D1DCRenderTarget> dc_rt_{};
-    platform::UniqueMemoryDc back_dc_{};
-    platform::UniqueGdiObject<HBITMAP> back_dib_{};
-    HGDIOBJ back_old_bmp_ = nullptr;
-    int back_width_ = 0;
-    int back_height_ = 0;
-
-    platform::UniqueGdiObject<HBRUSH> brush_chrome_{};
-    platform::UniqueGdiObject<HBRUSH> brush_surface_{};
-    platform::UniqueGdiObject<HBRUSH> brush_list_bg_{};
-    platform::UniqueGdiObject<HBRUSH> brush_sel_bg_{};
-    platform::UniqueGdiObject<HPEN> pen_hi_{};
-    platform::UniqueGdiObject<HPEN> pen_face_{};
-    platform::UniqueGdiObject<HPEN> pen_sh_{};
-    platform::UniqueGdiObject<HPEN> pen_dark_{};
-    platform::UniqueGdiObject<HPEN> pen_frame_dark_{};
-    platform::UniqueGdiObject<HFONT> font_ui_{};
-    platform::UniqueGdiObject<HFONT> font_ui_bold_{};
+    ClassicWindowSurface surface_{};
 };
 
 }  // namespace pin_notes::ui

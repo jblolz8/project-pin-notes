@@ -6,7 +6,6 @@
 #include "resource.h"
 #include "ui/AppCoordinator.hpp"
 #include "ui/BorderlessChrome.hpp"
-#include "ui/MarkdownRenderer.hpp"
 #include "ui/NoteDialogActions.hpp"
 
 #include <commdlg.h>
@@ -160,7 +159,7 @@ bool MainWindow::create(HINSTANCE instance,
     if (class_small == nullptr) {
         class_small = class_big;
     }
-    fallback_small_icon_ = class_small;
+    surface_.set_fallback_small_icon(class_small);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -206,8 +205,8 @@ bool MainWindow::create(HINSTANCE instance,
 
     const float initial_scale = get_window_dpi_scale(hwnd_);
     rebuild_gdi_resources(initial_scale);
-    reload_titlebar_icon(initial_scale);
-    ensure_dc_render_target();
+    surface_.reload_titlebar_icon(instance_, initial_scale);
+    (void)surface_.ensure_dc_render_target(coordinator_.d2d_factory());
 
     // Subclassed Search Bar control.
     if (!search_bar_.create(hwnd_, instance_, &coordinator_.theme(), initial_scale,
@@ -215,8 +214,8 @@ bool MainWindow::create(HINSTANCE instance,
         destroy();
         return false;
     }
-    if (font_ui_) {
-        search_bar_.set_font(font_ui_.get());
+    if (surface_.font_ui() != nullptr) {
+        search_bar_.set_font(surface_.font_ui());
     }
     SearchBarCallbacks search_cbs{};
     search_cbs.on_query_changed = [this](std::string query_utf8) {
@@ -332,115 +331,19 @@ void MainWindow::destroy() noexcept {
         ::DestroyWindow(hwnd_);
     }
     hwnd_ = nullptr;
-    dc_rt_.reset();
-    release_back_buffer();
+    surface_.release_all_render_resources();
 }
 
 void MainWindow::rebuild_gdi_resources(float dpi_scale) noexcept {
-    const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
-    const ThemePalette& pal = coordinator_.theme().palette;
-
-    brush_chrome_.reset(::CreateSolidBrush(pal.chrome_face));
-    brush_surface_.reset(::CreateSolidBrush(pal.surface));
-    brush_list_bg_.reset(::CreateSolidBrush(pal.list_bg));
-    brush_sel_bg_.reset(::CreateSolidBrush(pal.selection_bg));
-    pen_hi_.reset(::CreatePen(PS_SOLID, 1, pal.highlight));
-    pen_face_.reset(::CreatePen(PS_SOLID, 1, pal.chrome_face));
-    pen_sh_.reset(::CreatePen(PS_SOLID, 1, pal.shadow));
-    pen_dark_.reset(::CreatePen(PS_SOLID, 1, pal.dark_shadow));
-    pen_frame_dark_.reset(::CreatePen(PS_SOLID, 1, pal.frame_outer_shadow));
-
-    const float ui_dip = coordinator_.theme().typography.ui_chrome_dip;
-    auto new_font_ui =
-        coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_MEDIUM, false);
-    if (new_font_ui) {
-        search_bar_.set_font(new_font_ui.get());
+    const GdiFontUpdate update =
+        surface_.rebuild_gdi_resources(coordinator_.theme(), coordinator_.font_loader(), dpi_scale);
+    if (update.font_ui_updated && surface_.font_ui() != nullptr) {
+        search_bar_.set_font(surface_.font_ui());
         if (rename_edit_ != nullptr && ::IsWindow(rename_edit_) != FALSE) {
             ::SendMessageW(rename_edit_, WM_SETFONT,
-                           reinterpret_cast<WPARAM>(new_font_ui.get()), TRUE);
-        }
-        font_ui_ = std::move(new_font_ui);
-    }
-    auto new_font_ui_bold =
-        coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_BOLD, false);
-    if (new_font_ui_bold) {
-        font_ui_bold_ = std::move(new_font_ui_bold);
-    }
-}
-
-void MainWindow::reload_titlebar_icon(float dpi_scale) noexcept {
-    const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
-    titlebar_icon_px_ = std::max(16, dip_to_px(16.0f, scale));
-    HICON loaded = static_cast<HICON>(::LoadImageW(
-        instance_, MAKEINTRESOURCEW(IDI_PIN_NOTES), IMAGE_ICON,
-        titlebar_icon_px_, titlebar_icon_px_, LR_DEFAULTCOLOR));
-    titlebar_icon_.reset(loaded);
-}
-
-void MainWindow::ensure_dc_render_target() noexcept {
-    if (!dc_rt_ && coordinator_.d2d_factory() != nullptr) {
-        dc_rt_ = create_dc_render_target(coordinator_.d2d_factory());
-    }
-}
-
-bool MainWindow::ensure_back_buffer(HDC ref_dc, int width, int height) noexcept {
-    if (width <= 0 || height <= 0) {
-        return false;
-    }
-    if (!back_dc_) {
-        back_dc_.reset(::CreateCompatibleDC(ref_dc));
-        if (!back_dc_) {
-            return false;
+                           reinterpret_cast<WPARAM>(surface_.font_ui()), TRUE);
         }
     }
-    if (back_dib_ && width <= back_width_ && height <= back_height_) {
-        return true;
-    }
-
-    if (back_old_bmp_ != nullptr) {
-        ::SelectObject(back_dc_.get(), back_old_bmp_);
-        back_old_bmp_ = nullptr;
-    }
-    back_dib_.reset();
-    back_width_ = 0;
-    back_height_ = 0;
-
-    const int cap_w = (width + 127) & ~127;
-    const int cap_h = (height + 127) & ~127;
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = cap_w;
-    bmi.bmiHeader.biHeight = -cap_h;  // Top-down 32bpp BGRA DIB for Direct2D BindDC
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = nullptr;
-    back_dib_.reset(::CreateDIBSection(ref_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!back_dib_ || bits == nullptr) {
-        back_dib_.reset();
-        return false;
-    }
-    HGDIOBJ prev = ::SelectObject(back_dc_.get(), back_dib_.get());
-    if (prev == nullptr || prev == HGDI_ERROR) {
-        back_dib_.reset();
-        return false;
-    }
-    back_old_bmp_ = prev;
-    back_width_ = cap_w;
-    back_height_ = cap_h;
-    return true;
-}
-
-void MainWindow::release_back_buffer() noexcept {
-    if (back_dc_ && back_old_bmp_ != nullptr) {
-        ::SelectObject(back_dc_.get(), back_old_bmp_);
-        back_old_bmp_ = nullptr;
-    }
-    back_dib_.reset();
-    back_dc_.reset();
-    back_width_ = 0;
-    back_height_ = 0;
 }
 
 void MainWindow::recompute_layout(bool defer_children, bool rebuild_view_layout) {
@@ -916,13 +819,7 @@ void MainWindow::refresh_watcher_banner() {
     const platform::FileWatcherStatus st = watcher_status_override_.has_value()
                                                ? *watcher_status_override_
                                                : coordinator_.file_watcher().status();
-    if (st.skipped_over_cap_dirs > 0) {
-        note_pane_.set_watcher_warning(std::wstring(kDefaultWatcherCapWarningText));
-    } else if (st.failed_dirs > 0) {
-        note_pane_.set_watcher_warning(std::wstring(kDefaultWatcherOfflineWarningText));
-    } else {
-        note_pane_.set_watcher_warning({});
-    }
+    note_pane_.set_watcher_warning(std::wstring(format_watcher_warning(st)));
 }
 
 void MainWindow::set_watcher_status_override(
@@ -1042,51 +939,6 @@ void MainWindow::focus_active_note() noexcept {
     }
 }
 
-void MainWindow::paint_title_bar(HDC dc,
-                                 const core::MainWindowLayout& layout,
-                                 float scale,
-                                 bool zoomed) const noexcept {
-    const ThemePalette& pal = coordinator_.theme().palette;
-    const RECT title_rc = to_win_rect(layout.title_bar, scale);
-    fill_horizontal_gradient(dc, title_rc,
-                             active_ ? pal.title_active_left : pal.title_inactive_left,
-                             active_ ? pal.title_active_right : pal.title_inactive_right);
-
-    const int title_h = static_cast<int>(title_rc.bottom - title_rc.top);
-    const int icon_draw_px = (title_h > 2) ? std::min(title_h - 2, titlebar_icon_px_) : 0;
-    const int icon_x = title_rc.left + dip_to_px(2.0f, scale);
-    const int icon_y = title_rc.top + (title_h - icon_draw_px) / 2;
-    HICON draw_icon = titlebar_icon_ ? titlebar_icon_.get() : fallback_small_icon_;
-    if (draw_icon != nullptr && icon_draw_px > 0) {
-        ::DrawIconEx(dc, icon_x, icon_y, draw_icon, icon_draw_px, icon_draw_px, 0, nullptr,
-                     DI_NORMAL);
-    }
-
-    HGDIOBJ old_font = ::SelectObject(dc, font_ui_bold_.get());
-    ::SetBkMode(dc, TRANSPARENT);
-    ::SetTextColor(dc, active_ ? pal.title_text : pal.title_inactive_text);
-
-    RECT text_rc = title_rc;
-    text_rc.left = icon_x + ((draw_icon != nullptr && icon_draw_px > 0)
-                                 ? (icon_draw_px + dip_to_px(4.0f, scale))
-                                 : dip_to_px(4.0f, scale));
-    text_rc.right = std::max<LONG>(
-        text_rc.left,
-        static_cast<LONG>(
-            caption_buttons_[static_cast<std::size_t>(TitleButtonId::LayerNormal)].rect.x -
-            dip_to_px(4.0f, scale)));
-    if (text_rc.right > text_rc.left) {
-        ::DrawTextW(dc, cached_caption_.c_str(), static_cast<int>(cached_caption_.size()),
-                    &text_rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    }
-
-    paint_win98_caption_buttons(dc, caption_buttons_, pressed_title_button_, zoomed, scale, pal,
-                                brush_chrome_.get(), pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
-                                pen_dark_.get());
-    ::SelectObject(dc, old_font);
-}
-
 void MainWindow::paint_left_panel(HDC dc,
                                   const core::MainWindowLayout& layout,
                                   float scale) const noexcept {
@@ -1095,17 +947,17 @@ void MainWindow::paint_left_panel(HDC dc,
     }
 
     const ThemePalette& pal = coordinator_.theme().palette;
-    ::FillRect(dc, &left_panel_px_, brush_chrome_.get());
+    ::FillRect(dc, &left_panel_px_, surface_.brush_chrome());
 
     // Header bar with compact File menu button.
-    HGDIOBJ old_font = ::SelectObject(dc, font_ui_.get());
+    HGDIOBJ old_font = ::SelectObject(dc, surface_.font_ui());
     ::SetBkMode(dc, TRANSPARENT);
     ::SetTextColor(dc, pal.text_primary);
 
     if (!is_empty_rect(btn_file_px_)) {
-        ::FillRect(dc, &btn_file_px_, brush_chrome_.get());
-        draw_bevel(dc, btn_file_px_, pressed_file_btn_, pen_hi_.get(), pen_face_.get(),
-                   pen_sh_.get(), pen_dark_.get());
+        ::FillRect(dc, &btn_file_px_, surface_.brush_chrome());
+        draw_bevel(dc, btn_file_px_, pressed_file_btn_, surface_.pen_hi(), surface_.pen_face(),
+                   surface_.pen_sh(), surface_.pen_dark());
         RECT lrc = btn_file_px_;
         if (pressed_file_btn_) {
             ::OffsetRect(&lrc, 1, 1);
@@ -1113,9 +965,9 @@ void MainWindow::paint_left_panel(HDC dc,
         ::DrawTextW(dc, L"File", 4, &lrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
     if (!is_empty_rect(btn_view_px_)) {
-        ::FillRect(dc, &btn_view_px_, brush_chrome_.get());
-        draw_bevel(dc, btn_view_px_, pressed_view_btn_, pen_hi_.get(), pen_face_.get(),
-                   pen_sh_.get(), pen_dark_.get());
+        ::FillRect(dc, &btn_view_px_, surface_.brush_chrome());
+        draw_bevel(dc, btn_view_px_, pressed_view_btn_, surface_.pen_hi(), surface_.pen_face(),
+                   surface_.pen_sh(), surface_.pen_dark());
         RECT lrc = btn_view_px_;
         if (pressed_view_btn_) {
             ::OffsetRect(&lrc, 1, 1);
@@ -1124,12 +976,13 @@ void MainWindow::paint_left_panel(HDC dc,
     }
 
     // Search bar sunken well with Search icon, placeholder, and inline 'x' clear button.
-    search_bar_.paint_well(dc, brush_list_bg_.get(), brush_chrome_.get(), pen_hi_.get(),
-                           pen_face_.get(), pen_sh_.get(), pen_dark_.get(), font_ui_.get());
+    search_bar_.paint_well(dc, surface_.brush_list_bg(), surface_.brush_chrome(),
+                           surface_.pen_hi(), surface_.pen_face(), surface_.pen_sh(),
+                           surface_.pen_dark(), surface_.font_ui());
 
     // Scrollable Temporary Notes + Opened Notes lists (precomputed geometry, visible-row culling).
     if (!is_empty_rect(left_list_px_)) {
-        ::FillRect(dc, &left_list_px_, brush_list_bg_.get());
+        ::FillRect(dc, &left_list_px_, surface_.brush_list_bg());
         const int saved_dc = ::SaveDC(dc);
         ::IntersectClipRect(dc, left_list_px_.left, left_list_px_.top, left_list_px_.right,
                             left_list_px_.bottom);
@@ -1141,19 +994,19 @@ void MainWindow::paint_left_panel(HDC dc,
 
         // Section 1: Temporary Notes header + "+ New" button (drawn only if visible).
         if (temp_hdr_px_.bottom > left_list_px_.top && temp_hdr_px_.top < left_list_px_.bottom) {
-            ::FillRect(dc, &temp_hdr_px_, brush_chrome_.get());
-            ::SelectObject(dc, font_ui_bold_.get());
+            ::FillRect(dc, &temp_hdr_px_, surface_.brush_chrome());
+            ::SelectObject(dc, surface_.font_ui_bold());
             ::SetTextColor(dc, pal.text_primary);
             RECT th_text = temp_hdr_px_;
             th_text.left += pad_x;
             th_text.right = std::max<LONG>(th_text.left, btn_new_temp_draw_px_.left - 4);
             ::DrawTextW(dc, L"Temporary Notes", 15, &th_text,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            ::SelectObject(dc, font_ui_.get());
+            ::SelectObject(dc, surface_.font_ui());
             if (!is_empty_rect(btn_new_temp_draw_px_)) {
-                ::FillRect(dc, &btn_new_temp_draw_px_, brush_chrome_.get());
-                draw_bevel(dc, btn_new_temp_draw_px_, pressed_new_btn_, pen_hi_.get(),
-                           pen_face_.get(), pen_sh_.get(), pen_dark_.get());
+                ::FillRect(dc, &btn_new_temp_draw_px_, surface_.brush_chrome());
+                draw_bevel(dc, btn_new_temp_draw_px_, pressed_new_btn_, surface_.pen_hi(),
+                           surface_.pen_face(), surface_.pen_sh(), surface_.pen_dark());
                 RECT nl = btn_new_temp_draw_px_;
                 if (pressed_new_btn_) {
                     ::OffsetRect(&nl, 1, 1);
@@ -1196,12 +1049,13 @@ void MainWindow::paint_left_panel(HDC dc,
                 const COLORREF primary_ink = selected ? pal.selection_text : pal.text_primary;
                 const COLORREF secondary_ink = selected ? pal.selection_text : pal.text_muted;
                 if (selected) {
-                    ::FillRect(dc, &rrc, brush_sel_bg_.get());
+                    ::FillRect(dc, &rrc, surface_.brush_sel_bg());
                 } else if (is_dragged_row) {
-                    ::FillRect(dc, &rrc, brush_chrome_.get());
+                    ::FillRect(dc, &rrc, surface_.brush_chrome());
                 }
                 if (is_dragged_row && rrc.right > rrc.left + 2 && rrc.bottom > rrc.top + 2) {
-                    HGDIOBJ old_pen = ::SelectObject(dc, selected ? pen_hi_.get() : pen_sh_.get());
+                    HGDIOBJ old_pen =
+                        ::SelectObject(dc, selected ? surface_.pen_hi() : surface_.pen_sh());
                     HGDIOBJ old_brush = ::SelectObject(dc, ::GetStockObject(NULL_BRUSH));
                     ::Rectangle(dc, rrc.left + 1, rrc.top, rrc.right - 1, rrc.bottom);
                     ::SelectObject(dc, old_brush);
@@ -1231,8 +1085,8 @@ void MainWindow::paint_left_panel(HDC dc,
                     }
                 }
 
-                draw_note_display_title(dc, trc, rec, font_ui_.get(), font_ui_.get(), primary_ink,
-                                        secondary_ink, L"Untitled");
+                draw_note_display_title(dc, trc, rec, surface_.font_ui(), surface_.font_ui(),
+                                        primary_ink, secondary_ink, L"Untitled");
             }
         };
 
@@ -1240,14 +1094,14 @@ void MainWindow::paint_left_panel(HDC dc,
 
         // Section 2: Opened Notes header (drawn only if visible).
         if (open_hdr_px_.bottom > left_list_px_.top && open_hdr_px_.top < left_list_px_.bottom) {
-            ::FillRect(dc, &open_hdr_px_, brush_chrome_.get());
-            ::SelectObject(dc, font_ui_bold_.get());
+            ::FillRect(dc, &open_hdr_px_, surface_.brush_chrome());
+            ::SelectObject(dc, surface_.font_ui_bold());
             ::SetTextColor(dc, pal.text_primary);
             RECT oh_text = open_hdr_px_;
             oh_text.left += pad_x;
             ::DrawTextW(dc, L"Opened Notes", 12, &oh_text,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            ::SelectObject(dc, font_ui_.get());
+            ::SelectObject(dc, surface_.font_ui());
         }
 
         draw_note_rows(filtered_opened_ids_, open_hdr_px_.top + sec_h, false);
@@ -1263,16 +1117,16 @@ void MainWindow::paint_left_panel(HDC dc,
             const RECT bar_rc{x0, cy - 1, x1, cy + 1};
             const RECT tick_l{x0, cy - 2, x0 + 2, cy + 2};
             const RECT tick_r{x1 - 2, cy - 2, x1, cy + 2};
-            ::FillRect(dc, &bar_rc, brush_sel_bg_.get());
-            ::FillRect(dc, &tick_l, brush_sel_bg_.get());
-            ::FillRect(dc, &tick_r, brush_sel_bg_.get());
+            ::FillRect(dc, &bar_rc, surface_.brush_sel_bg());
+            ::FillRect(dc, &tick_l, surface_.brush_sel_bg());
+            ::FillRect(dc, &tick_r, surface_.brush_sel_bg());
         }
 
         ::RestoreDC(dc, saved_dc);
     }
 
-    draw_bevel(dc, left_panel_px_, true, pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
-               pen_dark_.get());
+    draw_bevel(dc, left_panel_px_, true, surface_.pen_hi(), surface_.pen_face(),
+               surface_.pen_sh(), surface_.pen_dark());
     ::SelectObject(dc, old_font);
 }
 
@@ -1287,8 +1141,8 @@ void MainWindow::paint_to_dc(HDC target_dc) {
         return;
     }
 
-    const bool use_back = ensure_back_buffer(target_dc, width, height);
-    HDC dc = use_back ? back_dc_.get() : target_dc;
+    const bool use_back = surface_.ensure_back_buffer(target_dc, width, height);
+    HDC dc = use_back ? surface_.back_dc() : target_dc;
 
     const float scale = get_window_dpi_scale(hwnd_);
     const bool zoomed = (::IsZoomed(hwnd_) != FALSE);
@@ -1305,37 +1159,39 @@ void MainWindow::paint_to_dc(HDC target_dc) {
         static_cast<float>(left_panel_width_dip_), static_cast<float>(chapters_panel_width_dip_));
 
     // 1. Base Win98 #D4D0C8 chrome fill.
-    ::FillRect(dc, &cr, brush_chrome_.get());
+    ::FillRect(dc, &cr, surface_.brush_chrome());
 
     // 2. Title bar + icon + Layer Mode & system buttons.
-    paint_title_bar(dc, layout, scale, zoomed);
+    surface_.paint_title_bar(dc, layout.title_bar, scale, active_, zoomed, cached_caption_,
+                             caption_buttons_, pressed_title_button_,
+                             coordinator_.theme().palette);
 
     // 3. Left Panel (File button, Search well, Temp & Opened lists).
     paint_left_panel(dc, layout, scale);
 
     // 4. Embedded NotePaneView (Middle Panel + .md-only Chapters Panel).
-    ensure_dc_render_target();
-    HRESULT d2d_hr = note_pane_.paint(dc, dc_rt_.get(), coordinator_.store());
+    ID2D1DCRenderTarget* dc_rt = surface_.ensure_dc_render_target(coordinator_.d2d_factory());
+    HRESULT d2d_hr = note_pane_.paint(dc, dc_rt, coordinator_.store());
     if (d2d_hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
-        dc_rt_.reset();
-        ensure_dc_render_target();
-        (void)note_pane_.paint(dc, dc_rt_.get(), coordinator_.store());
+        surface_.reset_dc_render_target();
+        dc_rt = surface_.ensure_dc_render_target(coordinator_.d2d_factory());
+        (void)note_pane_.paint(dc, dc_rt, coordinator_.store());
     }
 
     // 4b. Classic Win98 etched splitter grips on visible splitters.
     if (layout.show_left_panel && !layout.left_splitter.empty()) {
-        draw_win98_splitter_grip(dc, to_win_rect(layout.left_splitter, scale), pen_hi_.get(),
-                                 pen_sh_.get());
+        draw_win98_splitter_grip(dc, to_win_rect(layout.left_splitter, scale), surface_.pen_hi(),
+                                 surface_.pen_sh());
     }
     if (layout.show_chapters_panel && !layout.chapters_splitter.empty()) {
-        draw_win98_splitter_grip(dc, to_win_rect(layout.chapters_splitter, scale), pen_hi_.get(),
-                                 pen_sh_.get());
+        draw_win98_splitter_grip(dc, to_win_rect(layout.chapters_splitter, scale),
+                                 surface_.pen_hi(), surface_.pen_sh());
     }
 
     // 5. Outer 2px raised 3D eXperience11 Classic window frame when not maximized.
     if (!zoomed) {
-        draw_classic_window_frame(dc, cr, pen_face_.get(), pen_hi_.get(), pen_sh_.get(),
-                                  pen_frame_dark_.get());
+        draw_classic_window_frame(dc, cr, surface_.pen_face(), surface_.pen_hi(),
+                                  surface_.pen_sh(), surface_.pen_frame_dark());
     }
 
     if (use_back) {
@@ -1987,8 +1843,9 @@ void MainWindow::launch_inline_edit(core::NoteId note_id,
     }
     renaming_note_id_ = note_id;
     renaming_display_alias_ = is_display_alias;
-    if (font_ui_) {
-        ::SendMessageW(rename_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_.get()), TRUE);
+    if (surface_.font_ui() != nullptr) {
+        ::SendMessageW(rename_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(surface_.font_ui()),
+                       TRUE);
     }
     ::SetWindowLongPtrW(rename_edit_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     rename_orig_proc_ = reinterpret_cast<WNDPROC>(::SetWindowLongPtrW(
@@ -2354,7 +2211,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             HDC hdc = reinterpret_cast<HDC>(wparam);
             ::SetTextColor(hdc, coordinator_.theme().palette.text_primary);
             ::SetBkColor(hdc, coordinator_.theme().palette.list_bg);
-            return reinterpret_cast<LRESULT>(brush_list_bg_.get());
+            return reinterpret_cast<LRESULT>(surface_.brush_list_bg());
         }
 
         case WM_NCCALCSIZE:
@@ -2382,7 +2239,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             const float new_scale = (new_dpi != 0u) ? (static_cast<float>(new_dpi) / 96.0f)
                                                     : get_window_dpi_scale(hwnd);
             rebuild_gdi_resources(new_scale);
-            reload_titlebar_icon(new_scale);
+            surface_.reload_titlebar_icon(instance_, new_scale);
             search_bar_.set_dpi_scale(new_scale);
             note_pane_.set_dpi_scale(new_scale);
             handle_dpi_changed(hwnd, lparam);
@@ -2436,12 +2293,9 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
 
         case WM_EXITSIZEMOVE: {
             RECT cr{};
-            if (back_dib_ && ::GetClientRect(hwnd, &cr) != FALSE) {
-                const int cw = static_cast<int>(cr.right - cr.left);
-                const int ch = static_cast<int>(cr.bottom - cr.top);
-                if (back_width_ - cw > 256 || back_height_ - ch > 256) {
-                    release_back_buffer();
-                }
+            if (::GetClientRect(hwnd, &cr) != FALSE) {
+                surface_.trim_back_buffer_if_oversized(static_cast<int>(cr.right - cr.left),
+                                                       static_cast<int>(cr.bottom - cr.top));
             }
             ::InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -2876,6 +2730,7 @@ LRESULT MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             search_bar_.destroy();
             layer_manager_.set_visible(false);
             hwnd_ = nullptr;
+            surface_.release_all_render_resources();
             if (allow_quit_) {
                 ::PostQuitMessage(0);
             }

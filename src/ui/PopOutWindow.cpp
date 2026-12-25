@@ -4,7 +4,6 @@
 #include "resource.h"
 #include "ui/AppCoordinator.hpp"
 #include "ui/BorderlessChrome.hpp"
-#include "ui/MarkdownRenderer.hpp"
 #include "ui/NoteDialogActions.hpp"
 
 #include <algorithm>
@@ -54,7 +53,7 @@ std::wstring build_popout_caption(const core::NoteRecord* rec) {
 PopOutWindow::PopOutWindow(AppCoordinator& coordinator)
     : coordinator_(coordinator),
       taskbar_created_msg_(::RegisterWindowMessageW(L"TaskbarCreated")) {
-    rebuild_gdi_resources(1.0f);
+    (void)surface_.rebuild_gdi_resources(coordinator_.theme(), coordinator_.font_loader(), 1.0f);
 }
 
 PopOutWindow::~PopOutWindow() noexcept {
@@ -89,7 +88,7 @@ bool PopOutWindow::create(HINSTANCE instance,
     if (class_small == nullptr) {
         class_small = class_big;
     }
-    fallback_small_icon_ = class_small;
+    surface_.set_fallback_small_icon(class_small);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -134,9 +133,10 @@ bool PopOutWindow::create(HINSTANCE instance,
     ::SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(class_small));
 
     const float initial_scale = get_window_dpi_scale(hwnd_);
-    rebuild_gdi_resources(initial_scale);
-    reload_titlebar_icon(initial_scale);
-    ensure_dc_render_target();
+    (void)surface_.rebuild_gdi_resources(coordinator_.theme(), coordinator_.font_loader(),
+                                         initial_scale);
+    surface_.reload_titlebar_icon(instance_, initial_scale);
+    (void)surface_.ensure_dc_render_target(coordinator_.d2d_factory());
 
     (void)info_tip_.create(instance_, &coordinator_.font_loader(), &coordinator_.theme());
 
@@ -215,8 +215,7 @@ void PopOutWindow::destroy() noexcept {
         ::DestroyWindow(hwnd_);
     }
     hwnd_ = nullptr;
-    dc_rt_.reset();
-    release_back_buffer();
+    surface_.release_all_render_resources();
 }
 
 void PopOutWindow::focus_existing() {
@@ -258,13 +257,7 @@ bool PopOutWindow::shows_chapters_panel() const noexcept {
 
 void PopOutWindow::refresh_watcher_banner() {
     const platform::FileWatcherStatus st = coordinator_.file_watcher().status();
-    if (st.skipped_over_cap_dirs > 0) {
-        note_pane_.set_watcher_warning(std::wstring(kDefaultWatcherCapWarningText));
-    } else if (st.failed_dirs > 0) {
-        note_pane_.set_watcher_warning(std::wstring(kDefaultWatcherOfflineWarningText));
-    } else {
-        note_pane_.set_watcher_warning({});
-    }
+    note_pane_.set_watcher_warning(std::wstring(format_watcher_warning(st)));
 }
 
 void PopOutWindow::set_dialog_hooks(PopOutDialogHooks hooks) {
@@ -293,98 +286,6 @@ core::PopOutWindowState PopOutWindow::capture_window_state() const noexcept {
                                    : chapters_panel_width_dip_;
     st.chapters_panel_width_dip = core::clamp_chapters_panel_width_dip(committed_chap);
     return st;
-}
-
-void PopOutWindow::rebuild_gdi_resources(float dpi_scale) noexcept {
-    const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
-    const ThemePalette& pal = coordinator_.theme().palette;
-
-    brush_chrome_.reset(::CreateSolidBrush(pal.chrome_face));
-    brush_surface_.reset(::CreateSolidBrush(pal.surface));
-    pen_hi_.reset(::CreatePen(PS_SOLID, 1, pal.highlight));
-    pen_face_.reset(::CreatePen(PS_SOLID, 1, pal.chrome_face));
-    pen_sh_.reset(::CreatePen(PS_SOLID, 1, pal.shadow));
-    pen_dark_.reset(::CreatePen(PS_SOLID, 1, pal.dark_shadow));
-    pen_frame_dark_.reset(::CreatePen(PS_SOLID, 1, pal.frame_outer_shadow));
-
-    const float ui_dip = coordinator_.theme().typography.ui_chrome_dip;
-    font_ui_ = coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_MEDIUM, false);
-    font_ui_bold_ = coordinator_.font_loader().create_gdi_font(false, ui_dip, scale, FW_BOLD, false);
-}
-
-void PopOutWindow::reload_titlebar_icon(float dpi_scale) noexcept {
-    const float scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
-    titlebar_icon_px_ = std::max(16, dip_to_px(16.0f, scale));
-    HICON loaded = static_cast<HICON>(::LoadImageW(
-        instance_, MAKEINTRESOURCEW(IDI_PIN_NOTES), IMAGE_ICON,
-        titlebar_icon_px_, titlebar_icon_px_, LR_DEFAULTCOLOR));
-    titlebar_icon_.reset(loaded);
-}
-
-void PopOutWindow::ensure_dc_render_target() noexcept {
-    if (!dc_rt_ && coordinator_.d2d_factory() != nullptr) {
-        dc_rt_ = create_dc_render_target(coordinator_.d2d_factory());
-    }
-}
-
-bool PopOutWindow::ensure_back_buffer(HDC ref_dc, int width, int height) noexcept {
-    if (width <= 0 || height <= 0) {
-        return false;
-    }
-    if (!back_dc_) {
-        back_dc_.reset(::CreateCompatibleDC(ref_dc));
-        if (!back_dc_) {
-            return false;
-        }
-    }
-    if (back_dib_ && width <= back_width_ && height <= back_height_) {
-        return true;
-    }
-
-    if (back_old_bmp_ != nullptr) {
-        ::SelectObject(back_dc_.get(), back_old_bmp_);
-        back_old_bmp_ = nullptr;
-    }
-    back_dib_.reset();
-    back_width_ = 0;
-    back_height_ = 0;
-
-    const int cap_w = (width + 127) & ~127;
-    const int cap_h = (height + 127) & ~127;
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = cap_w;
-    bmi.bmiHeader.biHeight = -cap_h;  // Top-down 32bpp BGRA DIB for Direct2D BindDC
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = nullptr;
-    back_dib_.reset(::CreateDIBSection(ref_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!back_dib_ || bits == nullptr) {
-        back_dib_.reset();
-        return false;
-    }
-    HGDIOBJ prev = ::SelectObject(back_dc_.get(), back_dib_.get());
-    if (prev == nullptr || prev == HGDI_ERROR) {
-        back_dib_.reset();
-        return false;
-    }
-    back_old_bmp_ = prev;
-    back_width_ = cap_w;
-    back_height_ = cap_h;
-    return true;
-}
-
-void PopOutWindow::release_back_buffer() noexcept {
-    if (back_dc_ && back_old_bmp_ != nullptr) {
-        ::SelectObject(back_dc_.get(), back_old_bmp_);
-        back_old_bmp_ = nullptr;
-    }
-    back_dib_.reset();
-    back_dc_.reset();
-    back_width_ = 0;
-    back_height_ = 0;
 }
 
 void PopOutWindow::recompute_layout(bool defer_children, bool rebuild_view_layout) {
@@ -493,51 +394,6 @@ void PopOutWindow::handle_store_event(const core::NoteEvent& ev) {
     }
 }
 
-void PopOutWindow::paint_title_bar(HDC dc,
-                                   const core::PopOutWindowLayout& layout,
-                                   float scale,
-                                   bool zoomed) const noexcept {
-    const ThemePalette& pal = coordinator_.theme().palette;
-    const RECT title_rc = to_win_rect(layout.title_bar, scale);
-    fill_horizontal_gradient(dc, title_rc,
-                             active_ ? pal.title_active_left : pal.title_inactive_left,
-                             active_ ? pal.title_active_right : pal.title_inactive_right);
-
-    const int title_h = static_cast<int>(title_rc.bottom - title_rc.top);
-    const int icon_draw_px = (title_h > 2) ? std::min(title_h - 2, titlebar_icon_px_) : 0;
-    const int icon_x = title_rc.left + dip_to_px(2.0f, scale);
-    const int icon_y = title_rc.top + (title_h - icon_draw_px) / 2;
-    HICON draw_icon = titlebar_icon_ ? titlebar_icon_.get() : fallback_small_icon_;
-    if (draw_icon != nullptr && icon_draw_px > 0) {
-        ::DrawIconEx(dc, icon_x, icon_y, draw_icon, icon_draw_px, icon_draw_px, 0, nullptr,
-                     DI_NORMAL);
-    }
-
-    HGDIOBJ old_font = ::SelectObject(dc, font_ui_bold_.get());
-    ::SetBkMode(dc, TRANSPARENT);
-    ::SetTextColor(dc, active_ ? pal.title_text : pal.title_inactive_text);
-
-    RECT text_rc = title_rc;
-    text_rc.left = icon_x + ((draw_icon != nullptr && icon_draw_px > 0)
-                                 ? (icon_draw_px + dip_to_px(4.0f, scale))
-                                 : dip_to_px(4.0f, scale));
-    text_rc.right = std::max<LONG>(
-        text_rc.left,
-        static_cast<LONG>(
-            caption_buttons_[static_cast<std::size_t>(TitleButtonId::LayerNormal)].rect.x -
-            dip_to_px(4.0f, scale)));
-    if (text_rc.right > text_rc.left) {
-        ::DrawTextW(dc, cached_caption_.c_str(), static_cast<int>(cached_caption_.size()),
-                    &text_rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    }
-
-    paint_win98_caption_buttons(dc, caption_buttons_, pressed_title_button_, zoomed, scale, pal,
-                                brush_chrome_.get(), pen_hi_.get(), pen_face_.get(), pen_sh_.get(),
-                                pen_dark_.get());
-    ::SelectObject(dc, old_font);
-}
-
 void PopOutWindow::paint_to_dc(HDC target_dc) {
     RECT cr{};
     if (hwnd_ == nullptr || target_dc == nullptr || ::GetClientRect(hwnd_, &cr) == FALSE) {
@@ -549,8 +405,8 @@ void PopOutWindow::paint_to_dc(HDC target_dc) {
         return;
     }
 
-    const bool use_back = ensure_back_buffer(target_dc, width, height);
-    HDC dc = use_back ? back_dc_.get() : target_dc;
+    const bool use_back = surface_.ensure_back_buffer(target_dc, width, height);
+    HDC dc = use_back ? surface_.back_dc() : target_dc;
 
     const float scale = get_window_dpi_scale(hwnd_);
     const bool zoomed = (::IsZoomed(hwnd_) != FALSE);
@@ -566,30 +422,32 @@ void PopOutWindow::paint_to_dc(HDC target_dc) {
         client_dip, fmt, chap_vis, zoomed, static_cast<float>(chapters_panel_width_dip_));
 
     // 1. Base Win98 #D4D0C8 chrome fill.
-    ::FillRect(dc, &cr, brush_chrome_.get());
+    ::FillRect(dc, &cr, surface_.brush_chrome());
 
     // 2. Title bar + icon + Layer Mode & system buttons.
-    paint_title_bar(dc, layout, scale, zoomed);
+    surface_.paint_title_bar(dc, layout.title_bar, scale, active_, zoomed, cached_caption_,
+                             caption_buttons_, pressed_title_button_,
+                             coordinator_.theme().palette);
 
     // 3. Embedded NotePaneView (Middle Panel + .md-only Chapters Panel).
-    ensure_dc_render_target();
-    HRESULT d2d_hr = note_pane_.paint(dc, dc_rt_.get(), coordinator_.store());
+    ID2D1DCRenderTarget* dc_rt = surface_.ensure_dc_render_target(coordinator_.d2d_factory());
+    HRESULT d2d_hr = note_pane_.paint(dc, dc_rt, coordinator_.store());
     if (d2d_hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
-        dc_rt_.reset();
-        ensure_dc_render_target();
-        (void)note_pane_.paint(dc, dc_rt_.get(), coordinator_.store());
+        surface_.reset_dc_render_target();
+        dc_rt = surface_.ensure_dc_render_target(coordinator_.d2d_factory());
+        (void)note_pane_.paint(dc, dc_rt, coordinator_.store());
     }
 
     // 3b. Classic Win98 etched splitter grip on visible Chapters splitter.
     if (layout.show_chapters_panel && !layout.chapters_splitter.empty()) {
-        draw_win98_splitter_grip(dc, to_win_rect(layout.chapters_splitter, scale), pen_hi_.get(),
-                                 pen_sh_.get());
+        draw_win98_splitter_grip(dc, to_win_rect(layout.chapters_splitter, scale),
+                                 surface_.pen_hi(), surface_.pen_sh());
     }
 
     // 4. Outer 2px raised 3D eXperience11 Classic window frame when not maximized.
     if (!zoomed) {
-        draw_classic_window_frame(dc, cr, pen_face_.get(), pen_hi_.get(), pen_sh_.get(),
-                                  pen_frame_dark_.get());
+        draw_classic_window_frame(dc, cr, surface_.pen_face(), surface_.pen_hi(),
+                                  surface_.pen_sh(), surface_.pen_frame_dark());
     }
 
     if (use_back) {
@@ -883,7 +741,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             HDC hdc = reinterpret_cast<HDC>(wparam);
             ::SetTextColor(hdc, coordinator_.theme().palette.text_primary);
             ::SetBkColor(hdc, coordinator_.theme().palette.surface);
-            return reinterpret_cast<LRESULT>(brush_surface_.get());
+            return reinterpret_cast<LRESULT>(surface_.brush_surface());
         }
 
         case WM_NCCALCSIZE:
@@ -909,8 +767,9 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             const UINT new_dpi = HIWORD(wparam);
             const float new_scale = (new_dpi != 0u) ? (static_cast<float>(new_dpi) / 96.0f)
                                                     : get_window_dpi_scale(hwnd);
-            rebuild_gdi_resources(new_scale);
-            reload_titlebar_icon(new_scale);
+            (void)surface_.rebuild_gdi_resources(coordinator_.theme(), coordinator_.font_loader(),
+                                                 new_scale);
+            surface_.reload_titlebar_icon(instance_, new_scale);
             note_pane_.set_dpi_scale(new_scale);
             handle_dpi_changed(hwnd, lparam);
             recompute_layout(true);
@@ -963,12 +822,9 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
 
         case WM_EXITSIZEMOVE: {
             RECT cr{};
-            if (back_dib_ && ::GetClientRect(hwnd, &cr) != FALSE) {
-                const int cw = static_cast<int>(cr.right - cr.left);
-                const int ch = static_cast<int>(cr.bottom - cr.top);
-                if (back_width_ - cw > 256 || back_height_ - ch > 256) {
-                    release_back_buffer();
-                }
+            if (::GetClientRect(hwnd, &cr) != FALSE) {
+                surface_.trim_back_buffer_if_oversized(static_cast<int>(cr.right - cr.left),
+                                                       static_cast<int>(cr.bottom - cr.top));
             }
             ::InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -1170,6 +1026,7 @@ LRESULT PopOutWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             note_pane_.destroy();
             layer_manager_.set_visible(false);
             hwnd_ = nullptr;
+            surface_.release_all_render_resources();
             const core::NoteId closed_id = note_id_;
             // Moves ownership into coordinator's retired graveyard (never deletes `this` inline).
             coordinator_.notify_popout_destroyed(closed_id, this);

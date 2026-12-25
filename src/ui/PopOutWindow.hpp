@@ -6,6 +6,7 @@
 #include "platform/Win32Handles.hpp"
 #include "platform/WindowLayerManager.hpp"
 #include "ui/ClassicInfoTip.hpp"
+#include "ui/ClassicWindowSurface.hpp"
 #include "ui/NotePaneView.hpp"
 #include "ui/Theme.hpp"
 
@@ -92,6 +93,7 @@ public:
     bool is_in_dispatch() const noexcept { return dispatch_depth_ > 0; }
     ClassicInfoTip& info_tip() noexcept { return info_tip_; }
     const ClassicInfoTip& info_tip() const noexcept { return info_tip_; }
+    const ClassicWindowSurface& surface() const noexcept { return surface_; }
     core::RectPx title_button_rect_px(std::size_t index) const noexcept {
         return (index < caption_buttons_.size()) ? caption_buttons_[index].rect : core::RectPx{};
     }
@@ -120,20 +122,9 @@ private:
     static LRESULT CALLBACK static_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
     LRESULT wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 
-    void rebuild_gdi_resources(float dpi_scale) noexcept;
-    void reload_titlebar_icon(float dpi_scale) noexcept;
-    bool ensure_back_buffer(HDC ref_dc, int width, int height) noexcept;
-    void release_back_buffer() noexcept;
-    void ensure_dc_render_target() noexcept;
-
     void recompute_layout(bool defer_children, bool rebuild_view_layout = true);
     void update_window_title() noexcept;
     void handle_store_event(const core::NoteEvent& ev);
-
-    void paint_title_bar(HDC dc,
-                         const core::PopOutWindowLayout& layout,
-                         float scale,
-                         bool zoomed) const noexcept;
 
     int hit_title_button(int x_px, int y_px) const noexcept;
     void trigger_title_button(TitleButtonId id);
@@ -152,10 +143,6 @@ private:
     core::NoteId note_id_ = core::kInvalidNoteId;
     core::WindowBounds last_bounds_{160, 160, 520, 480};
     std::wstring cached_caption_{L"Pin Notes"};
-
-    HICON fallback_small_icon_ = nullptr;
-    platform::UniqueHIcon titlebar_icon_{};
-    int titlebar_icon_px_ = 16;
 
     UINT taskbar_created_msg_ = 0;
     bool active_ = true;
@@ -181,22 +168,7 @@ private:
 
     PopOutDialogHooks dialog_hooks_{};
 
-    platform::UniqueComPtr<ID2D1DCRenderTarget> dc_rt_{};
-    platform::UniqueMemoryDc back_dc_{};
-    platform::UniqueGdiObject<HBITMAP> back_dib_{};
-    HGDIOBJ back_old_bmp_ = nullptr;
-    int back_width_ = 0;
-    int back_height_ = 0;
-
-    platform::UniqueGdiObject<HBRUSH> brush_chrome_{};
-    platform::UniqueGdiObject<HBRUSH> brush_surface_{};
-    platform::UniqueGdiObject<HPEN> pen_hi_{};
-    platform::UniqueGdiObject<HPEN> pen_face_{};
-    platform::UniqueGdiObject<HPEN> pen_sh_{};
-    platform::UniqueGdiObject<HPEN> pen_dark_{};
-    platform::UniqueGdiObject<HPEN> pen_frame_dark_{};
-    platform::UniqueGdiObject<HFONT> font_ui_{};
-    platform::UniqueGdiObject<HFONT> font_ui_bold_{};
+    ClassicWindowSurface surface_{};
 };
 
 }  // namespace pin_notes::ui
