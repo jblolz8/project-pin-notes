@@ -2,10 +2,10 @@
 
 #include "core/TextUtils.hpp"
 #include "platform/AppPaths.hpp"
+#include "platform/ShellLaunch.hpp"
 #include "platform/StartupRegistry.hpp"
 #include "platform/Utf8Win32.hpp"
 #include "ui/MainWindow.hpp"
-#include "ui/MarkdownRenderer.hpp"
 #include "ui/PopOutWindow.hpp"
 
 #include <algorithm>
@@ -83,7 +83,9 @@ AppCoordinator::AppCoordinator(CoordinatorServices services) : services_(std::mo
         };
     }
     if (!services_.open_hyperlink) {
-        services_.open_hyperlink = [](std::string_view href) { return ui::open_hyperlink(href); };
+        services_.open_hyperlink = [](std::string_view href) {
+            return platform::open_hyperlink(href);
+        };
     }
     if (!services_.now_ms) {
         services_.now_ms = []() -> std::uint64_t { return ::GetTickCount64(); };
@@ -442,9 +444,7 @@ core::SessionSnapshot AppCoordinator::build_session_snapshot() const {
         snap.main_window = loaded_main_window_state_;
     }
 
-    if (collect_popout_states_) {
-        snap.popouts = collect_popout_states_();
-    } else if (popouts_cached_for_quit_) {
+    if (popouts_cached_for_quit_) {
         for (const core::PopOutWindowState& p : cached_popout_states_) {
             if (store_.find(p.note_id) != nullptr) {
                 snap.popouts.push_back(p);
@@ -1140,9 +1140,6 @@ bool AppCoordinator::close_popout_for_note(core::NoteId id) {
         std::remove_if(cached_popout_states_.begin(), cached_popout_states_.end(),
                        [id](const core::PopOutWindowState& s) { return s.note_id == id; }),
         cached_popout_states_.end());
-    if (on_close_popout_for_note_) {
-        on_close_popout_for_note_(id);
-    }
 
     const auto it = popouts_.find(id);
     if (it == popouts_.end()) {
@@ -1305,26 +1302,6 @@ void AppCoordinator::unregister_main_window(MainWindow* win) noexcept {
     if (registered_main_window_ == win) {
         registered_main_window_ = nullptr;
     }
-}
-
-void AppCoordinator::set_popout_hooks(
-    std::function<void(core::NoteId)> on_open_or_focus_popout,
-    std::function<void(core::NoteId)> on_close_popout_for_note,
-    std::function<std::vector<core::PopOutWindowState>()> collect_popout_states) {
-    on_open_or_focus_popout_ = std::move(on_open_or_focus_popout);
-    on_close_popout_for_note_ = std::move(on_close_popout_for_note);
-    collect_popout_states_ = std::move(collect_popout_states);
-}
-
-void AppCoordinator::request_open_or_focus_popout(core::NoteId id) {
-    if (id == core::kInvalidNoteId) {
-        return;
-    }
-    if (on_open_or_focus_popout_) {
-        on_open_or_focus_popout_(id);
-        return;
-    }
-    (void)open_or_focus_popout(id, nullptr, true);
 }
 
 void AppCoordinator::set_active_note_id(core::NoteId id) {

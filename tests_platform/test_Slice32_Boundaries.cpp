@@ -4,6 +4,8 @@
 #include "core/LayoutModel.hpp"
 #include "core/MarkdownParser.hpp"
 #include "core/NoteTypes.hpp"
+#include "core/TextUtils.hpp"
+#include "platform/ShellLaunch.hpp"
 #include "platform/Win32Handles.hpp"
 #include "ui/FontLoader.hpp"
 #include "ui/MarkdownRenderer.hpp"
@@ -431,95 +433,17 @@ TEST(Slice32_Boundaries, HyperlinkAllowlist_ExactLength32767ControlsInvalidUtf8A
         return out;
     };
 
-    // Exact length crossings 32766 -> 32767 -> 32768 for all three allowed schemes.
-    struct SchemeSample {
-        std::string_view prefix;
-        char pad;
-    };
-    constexpr SchemeSample kSchemes[] = {
-        {"http://a/", 'x'},
-        {"https://example.com/", 'a'},
-        {"mailto:a@b.co?s=", 'm'},
-    };
-    for (const SchemeSample& s : kSchemes) {
-        const std::string len_32766 = make_padded(s.prefix, s.pad, 32766u);
-        const std::string len_32767 = make_padded(s.prefix, s.pad, 32767u);
-        const std::string len_32768 = make_padded(s.prefix, s.pad, 32768u);
-        CHECK_EQ(len_32766.size(), std::size_t{32766});
-        CHECK_EQ(len_32767.size(), std::size_t{32767});
-        CHECK_EQ(len_32768.size(), std::size_t{32768});
-        CHECK(pin_notes::ui::is_safe_hyperlink_url(len_32766));
-        CHECK(pin_notes::ui::is_safe_hyperlink_url(len_32767));
-        CHECK(!pin_notes::ui::is_safe_hyperlink_url(len_32768));
-    }
-
-    // Multi-byte UTF-8 boundary at 32767 bytes.
-    std::string utf8_32767("https://example.com/");
-    for (std::size_t i = 0u; i < 16373u; ++i) {
-        utf8_32767.append("\xC3\xA9", 2u);
-    }
-    utf8_32767.push_back('a');
-    CHECK_EQ(utf8_32767.size(), std::size_t{32767});
-    CHECK(pin_notes::ui::is_safe_hyperlink_url(utf8_32767));
-
-    std::string utf8_32768("https://example.com/");
-    for (std::size_t i = 0u; i < 16374u; ++i) {
-        utf8_32768.append("\xC3\xA9", 2u);
-    }
-    CHECK_EQ(utf8_32768.size(), std::size_t{32768});
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url(utf8_32768));
-
-    std::string utf8_truncated("https://example.com/");
-    for (std::size_t i = 0u; i < 16373u; ++i) {
-        utf8_truncated.append("\xC3\xA9", 2u);
-    }
-    utf8_truncated.push_back('\xC3');
-    CHECK_EQ(utf8_truncated.size(), std::size_t{32767});
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url(utf8_truncated));
-
-    // Control bytes placed at the final index 32766 of a 32767-byte URL.
-    constexpr char kFinalControls[] = {'\0', '\x01', '\x1F', '\x7F'};
-    for (char ctrl : kFinalControls) {
-        std::string with_ctrl = make_padded("https://example.com/", 'a', 32767u);
-        CHECK_EQ(with_ctrl.size(), std::size_t{32767});
-        with_ctrl[32766u] = ctrl;
-        CHECK(!pin_notes::ui::is_safe_hyperlink_url(with_ctrl));
-    }
-
-    // Shortest valid URLs and mailto: space rules.
-    CHECK(pin_notes::ui::is_safe_hyperlink_url("http://a"));
-    CHECK(pin_notes::ui::is_safe_hyperlink_url("https://a"));
-    CHECK(pin_notes::ui::is_safe_hyperlink_url("mailto:a"));
-    CHECK(pin_notes::ui::is_safe_hyperlink_url("mailto:a@b.com?subject=Hi There"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("mailto: a@b.com"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("mailto:a@b.com "));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("https://example.com/a b"));
-
-    // 1-char-short prefixes, hostless/backslash bypasses, controls, and invalid UTF-8.
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("http:/example.com"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("https:/example.com"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("mailt:a@b.com"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("http:///path"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("https://\\server\\share"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url(std::string_view("http://\0a", 9u)));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("https://example.com/\x01"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("https://example.com/\x1F"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("mailto:a@b.com\x1F"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("mailto:a@b.com\x7F"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url(std::string_view("mailto:a@b.com\0bad", 18u)));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("https://example.com/\xFF"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("https://example.com/\xC0\xAF"));
-    CHECK(!pin_notes::ui::is_safe_hyperlink_url("https://example.com/\xED\xA0\x80"));
-
-    // open_hyperlink is invoked STRICTLY ONLY on rejected payloads (never invokes ShellExecuteW).
+    // Pure URL allowlist/length/control-byte boundaries are exhaustively covered in
+    // tests/test_TextUtils.cpp. Here we verify platform::open_hyperlink rejects unsafe payloads
+    // before invoking ShellExecuteW.
     const std::string too_long_https = make_padded("https://example.com/", 'a', 32768u);
-    CHECK(!pin_notes::ui::open_hyperlink(too_long_https));
-    CHECK(!pin_notes::ui::open_hyperlink("http:///path"));
-    CHECK(!pin_notes::ui::open_hyperlink("https://\\server\\share"));
-    CHECK(!pin_notes::ui::open_hyperlink("https://example.com/\xFF"));
-    CHECK(!pin_notes::ui::open_hyperlink("https://example.com/a b"));
-    CHECK(!pin_notes::ui::open_hyperlink("mailto: a@b.com"));
-    CHECK(!pin_notes::ui::open_hyperlink("mailto:a@b.com\x1F"));
+    CHECK(!pin_notes::platform::open_hyperlink(too_long_https));
+    CHECK(!pin_notes::platform::open_hyperlink("http:///path"));
+    CHECK(!pin_notes::platform::open_hyperlink("https://\\server\\share"));
+    CHECK(!pin_notes::platform::open_hyperlink("https://example.com/\xFF"));
+    CHECK(!pin_notes::platform::open_hyperlink("https://example.com/a b"));
+    CHECK(!pin_notes::platform::open_hyperlink("mailto: a@b.com"));
+    CHECK(!pin_notes::platform::open_hyperlink("mailto:a@b.com\x1F"));
 }
 
 TEST(Slice32_Boundaries, BuildLayout_NarrowAndDeepNonTaskListMarkersNoOverlapOrBleed) {

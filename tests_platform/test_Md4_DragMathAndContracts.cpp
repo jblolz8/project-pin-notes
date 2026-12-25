@@ -1,4 +1,5 @@
 #include "TestFramework.hpp"
+#include "Md4DragTestHelpers.hpp"
 #include "PlatformTestHelpers.hpp"
 
 #include "core/NoteStore.hpp"
@@ -55,7 +56,8 @@ using pin_notes::ui::NotePaneCallbacks;
 using pin_notes::ui::NotePaneView;
 using pin_notes::ui::NoteReorderTarget;
 using pin_notes::ui::PopOutWindow;
-using pin_notes::ui::compute_note_reorder_target;
+using pin_notes::test_platform::compute_note_reorder_target;
+using pin_notes::ui::compute_uniform_note_reorder_target;
 using pin_notes::ui::exceeds_drag_threshold;
 
 constexpr std::uint32_t kSelectionBgRgb = 0x000A246Au;  // ThemePalette::selection_bg #0A246A
@@ -137,43 +139,45 @@ TEST(Md4_NoteDragReorder, DragMathMidpointsOddHeightsIntExtremesAnd1024RowSweep)
         CHECK_EQ(actual, tc.expected);
     }
 
-    // 2. Table-driven compute_note_reorder_target midpoints, odd heights, extremes & guards.
-    struct TargetCase {
+    // 2. Table-driven production compute_uniform_note_reorder_target midpoints, odd heights,
+    //    extremes & guards.
+    struct UniformTargetCase {
         int pointer_y;
-        std::vector<int> tops;
+        int start_y;
+        std::size_t row_count;
         int row_h;
         std::size_t src;
         std::size_t expected_target;
         int expected_indicator;
         bool expected_no_op;
     };
-    const std::vector<TargetCase> target_cases = {
+    const std::vector<UniformTargetCase> target_cases = {
         // Middle row src = 1 on tops = {100, 122, 144}, row_h = 22 (midpoints 111, 133, 155).
-        {110, {100, 122, 144}, 22, 1u, 0u, 100, false},
-        {111, {100, 122, 144}, 22, 1u, 1u, 122, true},
-        {132, {100, 122, 144}, 22, 1u, 1u, 122, true},
-        {133, {100, 122, 144}, 22, 1u, 1u, 144, true},
-        {154, {100, 122, 144}, 22, 1u, 1u, 144, true},
-        {155, {100, 122, 144}, 22, 1u, 2u, 166, false},
+        {110, 100, 3u, 22, 1u, 0u, 100, false},
+        {111, 100, 3u, 22, 1u, 1u, 122, true},
+        {132, 100, 3u, 22, 1u, 1u, 122, true},
+        {133, 100, 3u, 22, 1u, 1u, 144, true},
+        {154, 100, 3u, 22, 1u, 1u, 144, true},
+        {155, 100, 3u, 22, 1u, 2u, 166, false},
         // Minimum positive height row_h = 1 (half_h = 0), tops = {10, 11}, src = 0.
-        {9, {10, 11}, 1, 0u, 0u, 10, true},
-        {10, {10, 11}, 1, 0u, 0u, 11, true},
-        {11, {10, 11}, 1, 0u, 1u, 12, false},
+        {9, 10, 2u, 1, 0u, 0u, 10, true},
+        {10, 10, 2u, 1, 0u, 0u, 11, true},
+        {11, 10, 2u, 1, 0u, 1u, 12, false},
         // Odd height row_h = 23 (half_h = 11), tops = {100, 123}, src = 0.
-        {133, {100, 123}, 23, 0u, 0u, 123, true},
-        {134, {100, 123}, 23, 0u, 1u, 146, false},
+        {133, 100, 2u, 23, 0u, 0u, 123, true},
+        {134, 100, 2u, 23, 0u, 1u, 146, false},
         // Negative scrolled tops & INT_MIN / INT_MAX saturation.
-        {-34, {-44, -22, 0}, 22, 2u, 0u, -44, false},
-        {kIntMax, {kIntMax - 33, kIntMax - 11}, 22, 0u, 1u, kIntMax, false},
-        {kIntMax, {kIntMax - 5, kIntMax - 2}, 22, 0u, 0u, kIntMax - 5, true},
-        {kIntMin, {kIntMin, kIntMin + 22}, 22, 1u, 0u, kIntMin, false},
+        {-34, -44, 3u, 22, 2u, 0u, -44, false},
+        {kIntMax, kIntMax - 33, 2u, 22, 0u, 1u, kIntMax, false},
+        {kIntMax, kIntMax, 3u, kIntMax, 0u, 0u, kIntMax, true},
+        {kIntMin, kIntMin, 2u, 22, 1u, 0u, kIntMin, false},
         // Invalid guards.
-        {0, {100, 122}, 22, kSizeMax, 0u, 0, true},
-        {0, {100, 122}, kIntMin, 1u, 1u, 0, true},
+        {0, 100, 2u, 22, kSizeMax, 0u, 0, true},
+        {0, 100, 2u, kIntMin, 1u, 1u, 0, true},
     };
-    for (const TargetCase& tc : target_cases) {
-        const NoteReorderTarget actual =
-            compute_note_reorder_target(tc.pointer_y, tc.tops, tc.row_h, tc.src);
+    for (const UniformTargetCase& tc : target_cases) {
+        const NoteReorderTarget actual = compute_uniform_note_reorder_target(
+            tc.pointer_y, tc.start_y, tc.row_count, tc.row_h, tc.src);
         const std::size_t actual_target = actual.target_index_within_kind;
         const int actual_indicator = actual.indicator_y_px;
         const bool actual_no_op = actual.is_no_op;
@@ -182,24 +186,33 @@ TEST(Md4_NoteDragReorder, DragMathMidpointsOddHeightsIntExtremesAnd1024RowSweep)
         CHECK_EQ(actual_no_op, tc.expected_no_op);
     }
 
-    // 3. 1,024-row scrolled sweep across every midpoint transition plus far clamps.
+    // Non-uniform oracle boundary check.
+    {
+        const NoteReorderTarget non_uniform =
+            compute_note_reorder_target(kIntMax, {kIntMax - 5, kIntMax - 2}, 22, 0u);
+        CHECK_EQ(non_uniform.target_index_within_kind, std::size_t{0});
+        CHECK_EQ(non_uniform.indicator_y_px, kIntMax - 5);
+        CHECK(non_uniform.is_no_op);
+    }
+
+    // 3. 1,024-row scrolled sweep across every midpoint transition plus far clamps on production helper.
     constexpr std::size_t kRowCount = 1024u;
+    constexpr int kStartY = -10000;
     constexpr int kRowHeight = 22;
     constexpr int kHalfHeight = kRowHeight / 2;
-    std::vector<int> tops;
-    tops.reserve(kRowCount);
-    for (std::size_t i = 0; i < kRowCount; ++i) {
-        tops.push_back(-10000 + static_cast<int>(i) * kRowHeight);
-    }
-    const int last_bottom = tops.back() + kRowHeight;
+    const int last_bottom = kStartY + static_cast<int>(kRowCount) * kRowHeight;
     const std::array<std::size_t, 8> sources = {0u, 1u, 63u, 64u, 65u, 511u, 1022u, 1023u};
 
     auto verify_slot = [&](std::size_t src, int pointer_y, std::size_t expected_slot) {
-        const NoteReorderTarget got = compute_note_reorder_target(pointer_y, tops, kRowHeight, src);
+        const NoteReorderTarget got =
+            compute_uniform_note_reorder_target(pointer_y, kStartY, kRowCount, kRowHeight, src);
         const bool exp_no_op = (expected_slot == src || expected_slot == src + 1u);
         const std::size_t exp_target =
             exp_no_op ? src : ((expected_slot > src) ? (expected_slot - 1u) : expected_slot);
-        const int exp_indicator = (expected_slot < kRowCount) ? tops[expected_slot] : last_bottom;
+        const int exp_indicator =
+            (expected_slot < kRowCount)
+                ? (kStartY + static_cast<int>(expected_slot) * kRowHeight)
+                : last_bottom;
         const bool got_no_op = got.is_no_op;
         const std::size_t got_target = got.target_index_within_kind;
         const int got_indicator = got.indicator_y_px;
@@ -211,7 +224,7 @@ TEST(Md4_NoteDragReorder, DragMathMidpointsOddHeightsIntExtremesAnd1024RowSweep)
     for (const std::size_t src : sources) {
         verify_slot(src, -15000, 0u);
         for (std::size_t i = 0; i < kRowCount; ++i) {
-            const int mid = tops[i] + kHalfHeight;
+            const int mid = kStartY + static_cast<int>(i) * kRowHeight + kHalfHeight;
             verify_slot(src, mid - 1, i);
             verify_slot(src, mid, i + 1u);
         }

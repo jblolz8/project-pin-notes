@@ -12,6 +12,7 @@
 #include "ui/FontLoader.hpp"
 #include "ui/MainWindow.hpp"
 #include "ui/NotePaneView.hpp"
+#include "ui/PopOutWindow.hpp"
 #include "ui/Theme.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -410,31 +411,27 @@ TEST(Slice34_Contracts, AppCoordinator_BuildSessionSnapshot_PrunesPopOutsAndPref
     CHECK(pending[0].bounds == (WindowBounds{30, 40, 420, 320}));
     CHECK(!pending[0].chapters_collapsed);
 
-    // Act & Assert 3: Register live pop-out hooks; invalid ID is a no-op, live hook wins.
-    std::vector<NoteId> opened_popouts;
-    std::vector<NoteId> closed_popouts;
-    coord2.set_popout_hooks(
-        [&](NoteId popped_id) { opened_popouts.push_back(popped_id); },
-        [&](NoteId closed_id) { closed_popouts.push_back(closed_id); },
-        []() {
-            return std::vector<PopOutWindowState>{
-                PopOutWindowState{12, LayerMode::Normal, WindowBounds{90, 90, 500, 400}, true},
-            };
-        });
+    // Act & Assert 3: Real PopOutWindow lifecycle: invalid ID is a no-op, open/focus deduplicates,
+    // snapshot captures live pop-out state, and close_popout_for_note destroys cleanly.
+    REQUIRE(coord2.init_graphics());
+    CHECK(coord2.open_or_focus_popout(kInvalidNoteId, nullptr, false) == nullptr);
+    CHECK_EQ(coord2.restore_pending_popouts(nullptr, false), std::size_t{1});
+    CHECK(coord2.pending_popout_states().empty());
 
-    coord2.request_open_or_focus_popout(kInvalidNoteId);
-    CHECK(opened_popouts.empty());
-    coord2.request_open_or_focus_popout(12);
-    REQUIRE(opened_popouts.size() == std::size_t{1});
-    CHECK_EQ(opened_popouts[0], NoteId{12});
-    CHECK(closed_popouts.empty());
+    pin_notes::ui::PopOutWindow* live_pop = coord2.find_popout(12);
+    REQUIRE(live_pop != nullptr);
+    CHECK_EQ(coord2.open_or_focus_popout(12, nullptr, false), live_pop);
+    CHECK_EQ(coord2.popout_count(), std::size_t{1});
 
     const SessionSnapshot live_snap = coord2.build_session_snapshot();
     REQUIRE(live_snap.popouts.size() == std::size_t{1});
     CHECK_EQ(live_snap.popouts[0].note_id, NoteId{12});
-    CHECK_EQ(live_snap.popouts[0].layer, LayerMode::Normal);
-    CHECK(live_snap.popouts[0].bounds == (WindowBounds{90, 90, 500, 400}));
-    CHECK(live_snap.popouts[0].chapters_collapsed);
+    CHECK_EQ(live_snap.popouts[0].layer, LayerMode::DesktopPinned);
+    CHECK(!live_snap.popouts[0].chapters_collapsed);
+
+    CHECK(coord2.close_popout_for_note(12));
+    CHECK(coord2.find_popout(12) == nullptr);
+    CHECK_EQ(coord2.popout_count(), std::size_t{0});
 }
 
 TEST(Slice34_Contracts, AppCoordinator_CheckboxWriteFailureAndMissingNoteSave_PreservesSync) {

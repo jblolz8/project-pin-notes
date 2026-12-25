@@ -5,6 +5,7 @@
 #include "core/MarkdownParser.hpp"
 #include "core/NoteTypes.hpp"
 #include "core/TextUtils.hpp"
+#include "platform/ShellLaunch.hpp"
 #include "platform/Win32Handles.hpp"
 #include "ui/FontLoader.hpp"
 #include "ui/MarkdownRenderer.hpp"
@@ -53,8 +54,8 @@ using pin_notes::ui::default_win98_theme;
 using pin_notes::ui::heading_scroll_y;
 using pin_notes::ui::hit_test_checkbox;
 using pin_notes::ui::hit_test_link;
-using pin_notes::ui::is_safe_hyperlink_url;
-using pin_notes::ui::open_hyperlink;
+using pin_notes::core::is_safe_hyperlink_url;
+using pin_notes::platform::open_hyperlink;
 
 UniqueComPtr<ID2D1Factory> create_d2d_factory() noexcept {
     UniqueComPtr<ID2D1Factory> factory{};
@@ -457,38 +458,8 @@ TEST(Slice32_HitTesting, LinkHitTestHandlesUtf16SurrogatePairsAndMultiLineWrappe
 }
 
 TEST(Slice32_Hyperlinks, AllowlistPermitsHttpHttpsMailtoAndRejectsDangerousSchemesAndControls) {
-    // Allowed URLs (including mixed-case schemes).
-    CHECK(is_safe_hyperlink_url("http://example.com"));
-    CHECK(is_safe_hyperlink_url("https://example.com/path?x=1&y=2#top"));
-    CHECK(is_safe_hyperlink_url("HTTP://EXAMPLE.COM"));
-    CHECK(is_safe_hyperlink_url("HtTpS://sub.domain.org:8443/a"));
-    CHECK(is_safe_hyperlink_url("mailto:hello@example.com"));
-    CHECK(is_safe_hyperlink_url("MAILTO:user+tag@example.org?subject=Hi"));
-
-    // Rejected URLs: dangerous schemes, paths, empty/whitespace, incomplete schemes, controls.
-    CHECK(!is_safe_hyperlink_url(""));
-    CHECK(!is_safe_hyperlink_url("   "));
-    CHECK(!is_safe_hyperlink_url("http://"));
-    CHECK(!is_safe_hyperlink_url("https://"));
-    CHECK(!is_safe_hyperlink_url("https://   "));
-    CHECK(!is_safe_hyperlink_url("mailto:"));
-    CHECK(!is_safe_hyperlink_url("mailto:   "));
-    CHECK(!is_safe_hyperlink_url("file:///C:/Windows/win.ini"));
-    CHECK(!is_safe_hyperlink_url("FILE://server/share"));
-    CHECK(!is_safe_hyperlink_url("javascript:alert(1)"));
-    CHECK(!is_safe_hyperlink_url("JavaScript:void(0)"));
-    CHECK(!is_safe_hyperlink_url("cmd:/c calc.exe"));
-    CHECK(!is_safe_hyperlink_url("ms-msdt:/id"));
-    CHECK(!is_safe_hyperlink_url("\\\\server\\share\\file.exe"));
-    CHECK(!is_safe_hyperlink_url("C:\\Windows\\System32\\calc.exe"));
-    CHECK(!is_safe_hyperlink_url(" https://example.com"));
-    CHECK(!is_safe_hyperlink_url("https://example.com\n"));
-    CHECK(!is_safe_hyperlink_url("https://example.com\r\n"));
-    CHECK(!is_safe_hyperlink_url("https://example.com\tfoo"));
-    CHECK(!is_safe_hyperlink_url(std::string_view("https://example.com\0evil", 24)));
-    CHECK(!is_safe_hyperlink_url(std::string_view("https://example.com\x7F", 20)));
-
-    // open_hyperlink safely returns false on rejected URLs without spawning ShellExecuteW.
+    // Platform ShellLaunch open_hyperlink delegates to core::is_safe_hyperlink_url (exhaustively
+    // tested in tests/test_TextUtils.cpp) and safely returns false without spawning ShellExecuteW.
     CHECK(!open_hyperlink(""));
     CHECK(!open_hyperlink("file:///C:/Windows/System32/notepad.exe"));
     CHECK(!open_hyperlink("javascript:alert(1)"));

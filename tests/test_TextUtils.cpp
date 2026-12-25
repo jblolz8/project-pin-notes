@@ -128,3 +128,102 @@ TEST(TextUtils, Fnv1aDeterministic) {
     CHECK_EQ(fnv1a_64("abc"), fnv1a_64("abc"));
     CHECK(fnv1a_64("abc") != fnv1a_64("abd"));
 }
+
+TEST(TextUtils, IsSafeHyperlinkUrlAllowlistAndSecurityBoundaries) {
+    // Allowed schemes (case-insensitive) and shortest valid payloads.
+    CHECK(is_safe_hyperlink_url("http://a"));
+    CHECK(is_safe_hyperlink_url("https://a"));
+    CHECK(is_safe_hyperlink_url("mailto:a"));
+    CHECK(is_safe_hyperlink_url("http://example.com"));
+    CHECK(is_safe_hyperlink_url("https://example.com/path?x=1&y=2#top"));
+    CHECK(is_safe_hyperlink_url("HTTP://EXAMPLE.COM"));
+    CHECK(is_safe_hyperlink_url("HtTpS://sub.domain.org:8443/a"));
+    CHECK(is_safe_hyperlink_url("mailto:hello@example.com"));
+    CHECK(is_safe_hyperlink_url("MAILTO:user+tag@example.org?subject=Hi There"));
+
+    // Rejected: empty, blanks, incomplete schemes, dangerous schemes, UNC/local paths.
+    CHECK(!is_safe_hyperlink_url(""));
+    CHECK(!is_safe_hyperlink_url("   "));
+    CHECK(!is_safe_hyperlink_url("http://"));
+    CHECK(!is_safe_hyperlink_url("https://"));
+    CHECK(!is_safe_hyperlink_url("https://   "));
+    CHECK(!is_safe_hyperlink_url("mailto:"));
+    CHECK(!is_safe_hyperlink_url("mailto:   "));
+    CHECK(!is_safe_hyperlink_url("http:/example.com"));
+    CHECK(!is_safe_hyperlink_url("https:/example.com"));
+    CHECK(!is_safe_hyperlink_url("mailt:a@b.com"));
+    CHECK(!is_safe_hyperlink_url("http:///path"));
+    CHECK(!is_safe_hyperlink_url("https://\\server\\share"));
+    CHECK(!is_safe_hyperlink_url("file:///C:/Windows/win.ini"));
+    CHECK(!is_safe_hyperlink_url("FILE://server/share"));
+    CHECK(!is_safe_hyperlink_url("javascript:alert(1)"));
+    CHECK(!is_safe_hyperlink_url("JavaScript:void(0)"));
+    CHECK(!is_safe_hyperlink_url("cmd:/c calc.exe"));
+    CHECK(!is_safe_hyperlink_url("ms-msdt:/id"));
+    CHECK(!is_safe_hyperlink_url("\\\\server\\share\\file.exe"));
+    CHECK(!is_safe_hyperlink_url("C:\\Windows\\System32\\calc.exe"));
+
+    // Space rules: no outer spaces; http/https reject any spaces; mailto allows interior spaces.
+    CHECK(!is_safe_hyperlink_url(" https://example.com"));
+    CHECK(!is_safe_hyperlink_url("https://example.com "));
+    CHECK(!is_safe_hyperlink_url("https://example.com/a b"));
+    CHECK(!is_safe_hyperlink_url("mailto: a@b.com"));
+    CHECK(!is_safe_hyperlink_url("mailto:a@b.com "));
+
+    // Control characters (< 0x20, 0x7F) and invalid UTF-8 rejected everywhere.
+    CHECK(!is_safe_hyperlink_url("https://example.com\n"));
+    CHECK(!is_safe_hyperlink_url("https://example.com\r\n"));
+    CHECK(!is_safe_hyperlink_url("https://example.com\tfoo"));
+    CHECK(!is_safe_hyperlink_url("https://example.com/\x01"));
+    CHECK(!is_safe_hyperlink_url("https://example.com/\x1F"));
+    CHECK(!is_safe_hyperlink_url("mailto:a@b.com\x1F"));
+    CHECK(!is_safe_hyperlink_url("mailto:a@b.com\x7F"));
+    CHECK(!is_safe_hyperlink_url(std::string_view("http://\0a", 9u)));
+    CHECK(!is_safe_hyperlink_url(std::string_view("https://example.com\0evil", 24u)));
+    CHECK(!is_safe_hyperlink_url(std::string_view("mailto:a@b.com\0bad", 18u)));
+    CHECK(!is_safe_hyperlink_url(std::string_view("https://example.com\x7F", 20u)));
+    CHECK(!is_safe_hyperlink_url("https://example.com/\xFF"));
+    CHECK(!is_safe_hyperlink_url("https://example.com/\xC0\xAF"));
+    CHECK(!is_safe_hyperlink_url("https://example.com/\xED\xA0\x80"));
+
+    // Exact 32767-byte length ceiling (ASCII and multi-byte UTF-8).
+    auto make_padded = [](std::string_view prefix, char pad, std::size_t total_len) {
+        std::string s(prefix);
+        if (total_len > s.size()) {
+            s.append(total_len - s.size(), pad);
+        }
+        return s;
+    };
+    for (const char* prefix : {"http://a/", "https://example.com/", "mailto:a@b.co?s="}) {
+        CHECK(is_safe_hyperlink_url(make_padded(prefix, 'a', 32766u)));
+        CHECK(is_safe_hyperlink_url(make_padded(prefix, 'a', 32767u)));
+        CHECK(!is_safe_hyperlink_url(make_padded(prefix, 'a', 32768u)));
+    }
+
+    std::string utf8_32767("https://example.com/");
+    for (std::size_t i = 0u; i < 16373u; ++i) {
+        utf8_32767.append("\xC3\xA9", 2u);
+    }
+    utf8_32767.push_back('a');
+    CHECK_EQ(utf8_32767.size(), std::size_t{32767});
+    CHECK(is_safe_hyperlink_url(utf8_32767));
+
+    std::string utf8_32768("https://example.com/");
+    for (std::size_t i = 0u; i < 16374u; ++i) {
+        utf8_32768.append("\xC3\xA9", 2u);
+    }
+    CHECK_EQ(utf8_32768.size(), std::size_t{32768});
+    CHECK(!is_safe_hyperlink_url(utf8_32768));
+
+    utf8_32767.back() = '\xC3';  // Truncated multi-byte sequence at the exact boundary
+    CHECK(!is_safe_hyperlink_url(utf8_32767));
+
+    // Control bytes placed at the final index 32766 of a 32767-byte URL.
+    constexpr char kFinalControls[] = {'\0', '\x01', '\x1F', '\x7F'};
+    for (char ctrl : kFinalControls) {
+        std::string with_ctrl = make_padded("https://example.com/", 'a', 32767u);
+        CHECK_EQ(with_ctrl.size(), std::size_t{32767});
+        with_ctrl[32766u] = ctrl;
+        CHECK(!is_safe_hyperlink_url(with_ctrl));
+    }
+}

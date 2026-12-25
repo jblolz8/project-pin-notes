@@ -1,4 +1,5 @@
 #include "TestFramework.hpp"
+#include "Md4DragTestHelpers.hpp"
 #include "PlatformTestHelpers.hpp"
 
 #include "core/NoteStore.hpp"
@@ -47,7 +48,7 @@ using pin_notes::ui::CoordinatorServices;
 using pin_notes::ui::MainWindow;
 using pin_notes::ui::NoteReorderTarget;
 using pin_notes::ui::PopOutWindow;
-using pin_notes::ui::compute_note_reorder_target;
+using pin_notes::test_platform::compute_note_reorder_target;
 using pin_notes::ui::compute_uniform_note_reorder_target;
 using pin_notes::ui::exceeds_drag_threshold;
 

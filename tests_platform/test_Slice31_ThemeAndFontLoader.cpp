@@ -63,8 +63,8 @@ TEST(Slice31_Theme, DefaultWin98PaletteOpaqueD2DColorsTypographyAndCopyConstants
     const Theme& theme = default_win98_theme();
 
     // 100% opaque eXperience11 Windows Classic palette tokens.
-    CHECK_EQ(theme.window_opacity, 1.0f);
     CHECK_EQ(theme.palette.chrome_face, RGB(212, 208, 200));
+    CHECK_EQ(theme.palette.scrollbar_track_bg, RGB(236, 234, 228));
     CHECK_EQ(theme.palette.title_active_left, RGB(10, 36, 106));
     CHECK_EQ(theme.palette.title_active_right, RGB(166, 202, 240));
     CHECK_EQ(theme.palette.title_inactive_left, RGB(128, 128, 128));

@@ -39,7 +39,7 @@ inline float resolve_effective_font_dip(float theme_dip,
     return (std::max)(min_dip, (std::max)(safe_theme, safe_loader));
 }
 
-// Tunable default user-facing copy constants for DEC-013 and DEC-014.
+// Default user-facing warning and policy-blocked dialog copy constants.
 inline constexpr std::wstring_view kDefaultWatcherCapWarningText =
     L"Live file sync limit reached (62 folders max). Some opened notes will not auto-reload "
     L"until reloaded manually.";
@@ -97,6 +97,7 @@ struct ThemePalette {
     COLORREF checkbox_check = RGB(0, 0, 128);            // #000080 task checkbox mark
     COLORREF lock_view_only_ink = RGB(10, 36, 106);      // #0A246A open padlock (View-Only)
     COLORREF lock_read_only_ink = RGB(128, 0, 0);        // #800000 closed padlock (Read-Only)
+    COLORREF scrollbar_track_bg = RGB(236, 234, 228);    // #ECEAE4 classic scrollbar track fill
 };
 
 struct TypographyMetrics {
@@ -121,7 +122,6 @@ struct Theme {
     ThemePalette palette{};
     TypographyMetrics typography{};
     float splitter_thickness_dip = 3.0f;
-    float window_opacity = 1.0f;  // Strictly 100% opaque in v1.
 };
 
 struct Win98ChromeMetrics {

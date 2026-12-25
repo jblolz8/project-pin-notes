@@ -35,10 +35,6 @@ bool is_empty_rect(const RECT& rc) noexcept {
 
 }  // namespace
 
-bool copy_utf8_to_clipboard(HWND owner, std::string_view utf8_text) noexcept {
-    return platform::copy_utf8_to_clipboard(owner, utf8_text);
-}
-
 NotePaneView::~NotePaneView() noexcept {
     destroy();
 }
@@ -134,7 +130,7 @@ void NotePaneView::rebuild_gdi_resources(float dpi_scale) noexcept {
     brush_surface_.reset(::CreateSolidBrush(pal.surface));
     brush_warn_.reset(::CreateSolidBrush(pal.banner_warning_bg));
     brush_err_.reset(::CreateSolidBrush(pal.banner_error_bg));
-    brush_sb_track_.reset(::CreateSolidBrush(RGB(236, 234, 228)));
+    brush_sb_track_.reset(::CreateSolidBrush(pal.scrollbar_track_bg));
 
     pen_hi_.reset(::CreatePen(PS_SOLID, 1, pal.highlight));
     pen_face_.reset(::CreatePen(PS_SOLID, 1, pal.chrome_face));
@@ -1299,7 +1295,7 @@ bool NotePaneView::handle_lbutton_down(const core::NoteStore& store, int x_px, i
             const std::string_view code_text(parsed_doc_.blocks[*block_idx].code_text);
             const bool copied = callbacks_.on_copy_code
                                     ? callbacks_.on_copy_code(code_text)
-                                    : copy_utf8_to_clipboard(parent_hwnd_, code_text);
+                                    : platform::copy_utf8_to_clipboard(parent_hwnd_, code_text);
             if (copied) {
                 copied_code_block_index_ = *block_idx;
                 if (parent_hwnd_ != nullptr && ::IsWindow(parent_hwnd_) != FALSE) {

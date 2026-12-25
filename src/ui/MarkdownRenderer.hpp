@@ -160,11 +160,4 @@ std::optional<std::size_t> hit_test_code_copy(const ViewLayout& layout,
 std::optional<float> heading_scroll_y(const ViewLayout& layout,
                                       std::size_t heading_index) noexcept;
 
-// Strictly allowlists case-insensitive http://, https://, and mailto: URLs with no embedded NUL
-// or ASCII control chars (< 0x20 or 0x7F), rejecting dangerous schemes, UNC paths, and blanks.
-bool is_safe_hyperlink_url(std::string_view href) noexcept;
-
-// Validates href with is_safe_hyperlink_url and opens it via ShellExecuteW(L"open").
-bool open_hyperlink(std::string_view href) noexcept;
-
 }  // namespace pin_notes::ui

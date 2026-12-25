@@ -2,7 +2,6 @@
 
 #include "core/TextUtils.hpp"
 #include "platform/Utf8Win32.hpp"
-#include "platform/Win32Handles.hpp"
 
 #include <cstring>
 #include <limits>
@@ -72,32 +71,6 @@ struct ScopedGlobalLock {
     ScopedGlobalLock& operator=(const ScopedGlobalLock&) = delete;
 };
 
-struct Win32ClipboardGuard {
-    bool open = false;
-    explicit Win32ClipboardGuard(HWND owner) noexcept : open(::OpenClipboard(owner) != FALSE) {}
-    ~Win32ClipboardGuard() noexcept {
-        if (open) {
-            ::CloseClipboard();
-        }
-    }
-    Win32ClipboardGuard(const Win32ClipboardGuard&) = delete;
-    Win32ClipboardGuard& operator=(const Win32ClipboardGuard&) = delete;
-};
-
-struct Win32GlobalLockGuard {
-    HGLOBAL mem = nullptr;
-    void* ptr = nullptr;
-    explicit Win32GlobalLockGuard(HGLOBAL h) noexcept
-        : mem(h), ptr(h != nullptr ? ::GlobalLock(h) : nullptr) {}
-    ~Win32GlobalLockGuard() noexcept {
-        if (mem != nullptr && ptr != nullptr) {
-            ::GlobalUnlock(mem);
-        }
-    }
-    Win32GlobalLockGuard(const Win32GlobalLockGuard&) = delete;
-    Win32GlobalLockGuard& operator=(const Win32GlobalLockGuard&) = delete;
-};
-
 }  // namespace
 
 std::optional<std::wstring> prepare_clipboard_utf16_text(std::string_view utf8_text) {
@@ -164,45 +137,17 @@ bool copy_utf8_to_clipboard(HWND owner,
 
 bool copy_utf8_to_clipboard(HWND owner, std::string_view utf8_text) noexcept {
     try {
-        const auto wide_opt = prepare_clipboard_utf16_text(utf8_text);
-        if (!wide_opt.has_value()) {
-            return false;
-        }
-        const std::wstring& wide = *wide_opt;
-
-        const std::size_t wchar_count = wide.size() + 1u;
-        if (wchar_count > (std::numeric_limits<SIZE_T>::max() / sizeof(wchar_t))) {
-            return false;
-        }
-        const SIZE_T byte_count = static_cast<SIZE_T>(wchar_count) * sizeof(wchar_t);
-
-        UniqueGlobalMem mem(::GlobalAlloc(GMEM_MOVEABLE, byte_count));
-        if (!mem) {
-            return false;
-        }
-        {
-            Win32GlobalLockGuard lock(mem.get());
-            if (lock.ptr == nullptr) {
-                return false;
-            }
-            if (!wide.empty()) {
-                std::memcpy(lock.ptr, wide.data(), wide.size() * sizeof(wchar_t));
-            }
-            static_cast<wchar_t*>(lock.ptr)[wide.size()] = L'\0';
-        }
-
-        Win32ClipboardGuard clip(owner);
-        if (!clip.open) {
-            return false;
-        }
-        if (::EmptyClipboard() == FALSE) {
-            return false;
-        }
-        if (::SetClipboardData(CF_UNICODETEXT, mem.get()) == nullptr) {
-            return false;
-        }
-        (void)mem.release();  // OS owns HGLOBAL once SetClipboardData succeeds.
-        return true;
+        static const ClipboardOps kWin32Ops{
+            [](UINT flags, SIZE_T bytes) -> HGLOBAL { return ::GlobalAlloc(flags, bytes); },
+            [](HGLOBAL mem) -> void* { return ::GlobalLock(mem); },
+            [](HGLOBAL mem) -> BOOL { return ::GlobalUnlock(mem); },
+            [](HGLOBAL mem) -> HGLOBAL { return ::GlobalFree(mem); },
+            [](HWND hwnd) -> BOOL { return ::OpenClipboard(hwnd); },
+            []() -> BOOL { return ::EmptyClipboard(); },
+            [](UINT format, HANDLE mem) -> HANDLE { return ::SetClipboardData(format, mem); },
+            []() -> BOOL { return ::CloseClipboard(); },
+        };
+        return copy_utf8_to_clipboard(owner, utf8_text, kWin32Ops);
     } catch (...) {
         return false;
     }

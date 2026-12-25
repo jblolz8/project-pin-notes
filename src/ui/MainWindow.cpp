@@ -1855,7 +1855,7 @@ void MainWindow::show_note_context_menu(core::NoteId note_id,
 
     switch (cmd) {
         case kCmdCtxOpenWindow:
-            coordinator_.request_open_or_focus_popout(note_id);
+            (void)coordinator_.open_or_focus_popout(note_id, nullptr, true);
             break;
         case kCmdCtxRename:
             begin_inline_rename(note_id);

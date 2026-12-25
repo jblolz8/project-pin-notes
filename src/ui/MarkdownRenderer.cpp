@@ -1,9 +1,6 @@
 #include "ui/MarkdownRenderer.hpp"
 
-#include "core/TextUtils.hpp"
 #include "platform/Utf8Win32.hpp"
-
-#include <shellapi.h>
 
 #include <algorithm>
 #include <array>
@@ -57,8 +54,6 @@ constexpr float kMinInlineCodeFontDip = 10.5f;
 constexpr float kMaxRenderFontDip = 512.0f;
 constexpr float kHrHeightDip = 12.0f;
 
-constexpr std::size_t kMaxHyperlinkLength = 32767u;
-
 float sanitize_viewport_width(float raw_width) noexcept {
     if (!std::isfinite(raw_width) || raw_width < kMinViewportWidthDip) {
         return kMinViewportWidthDip;
@@ -75,22 +70,6 @@ float finite_non_negative(float value) noexcept {
 
 bool rect_contains(const core::RectDip& r, float x, float y) noexcept {
     return !r.empty() && x >= r.x && x < (r.x + r.width) && y >= r.y && y < (r.y + r.height);
-}
-
-char ascii_lower(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-bool starts_with_ascii_icase(std::string_view text, std::string_view prefix) noexcept {
-    if (text.size() < prefix.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < prefix.size(); ++i) {
-        if (ascii_lower(text[i]) != ascii_lower(prefix[i])) {
-            return false;
-        }
-    }
-    return true;
 }
 
 D2D1_RECT_F to_d2d_rect(const core::RectDip& r) noexcept {
@@ -1307,64 +1286,6 @@ std::optional<float> heading_scroll_y(const ViewLayout& layout,
         return std::nullopt;
     }
     return finite_non_negative(layout.heading_y_offsets[heading_index]);
-}
-
-bool is_safe_hyperlink_url(std::string_view href) noexcept {
-    if (href.empty() || href.size() > kMaxHyperlinkLength) {
-        return false;
-    }
-    if (href.front() == ' ' || href.back() == ' ') {
-        return false;
-    }
-    for (char ch : href) {
-        const unsigned char u = static_cast<unsigned char>(ch);
-        if (u < 0x20u || u == 0x7Fu) {
-            return false;
-        }
-    }
-    if (!core::is_valid_utf8(href)) {
-        return false;
-    }
-
-    if (starts_with_ascii_icase(href, "http://") || starts_with_ascii_icase(href, "https://")) {
-        const std::size_t prefix_len = starts_with_ascii_icase(href, "https://") ? 8u : 7u;
-        const std::string_view rest = href.substr(prefix_len);
-        if (rest.empty() || rest.front() == ' ' || rest.front() == '/' || rest.front() == '\\') {
-            return false;
-        }
-        if (rest.find(' ') != std::string_view::npos) {
-            return false;
-        }
-        return true;
-    }
-
-    if (starts_with_ascii_icase(href, "mailto:")) {
-        const std::string_view rest = href.substr(7u);
-        if (rest.empty() || rest.front() == ' ') {
-            return false;
-        }
-        for (char c : rest) {
-            if (c != ' ') {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    return false;
-}
-
-bool open_hyperlink(std::string_view href) noexcept {
-    if (!is_safe_hyperlink_url(href)) {
-        return false;
-    }
-    const auto wide = platform::utf8_to_wide(href);
-    if (!wide || wide->empty()) {
-        return false;
-    }
-    const HINSTANCE result =
-        ::ShellExecuteW(nullptr, L"open", wide->c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    return reinterpret_cast<std::intptr_t>(result) > 32;
 }
 
 }  // namespace pin_notes::ui

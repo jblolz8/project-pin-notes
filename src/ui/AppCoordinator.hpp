@@ -125,7 +125,7 @@ struct CoordinatorServices {
 };
 
 // Centralized application controller owning NoteStore, persistence, FileWatcher, TrayController,
-// shared Direct2D/DirectWrite/FontLoader resources, MainWindow, and clean Slice 3.5 PopOut hooks.
+// shared Direct2D/DirectWrite/FontLoader resources, MainWindow, and PopOutWindow lifecycle.
 class AppCoordinator {
 public:
     explicit AppCoordinator(CoordinatorServices services = {});
@@ -185,7 +185,7 @@ public:
     WatcherProcessResult process_dirty_keys(std::span<const std::string> dirty_keys,
                                             std::uint64_t now_ms);
 
-    // Run-on-startup toggle with DEC-014 policy-blocked feedback alert.
+    // Run-on-startup toggle with user-facing alert when Windows policy blocks registry writes.
     bool is_run_on_startup_enabled() const;
     bool toggle_run_on_startup(HWND parent_hwnd);
 
@@ -214,13 +214,6 @@ public:
 
     void register_main_window(MainWindow* win) noexcept;
     void unregister_main_window(MainWindow* win) noexcept;
-
-    // Optional Pop-Out hook overrides (retained for test/extension seams).
-    void set_popout_hooks(
-        std::function<void(core::NoteId)> on_open_or_focus_popout,
-        std::function<void(core::NoteId)> on_close_popout_for_note,
-        std::function<std::vector<core::PopOutWindowState>()> collect_popout_states);
-    void request_open_or_focus_popout(core::NoteId id);
 
     void set_active_note_id(core::NoteId id);
     core::NoteId active_note_id() const noexcept;
@@ -291,10 +284,6 @@ private:
     std::unordered_set<core::NoteId> pending_temp_saves_{};
     bool pending_manifest_backup_ = false;
     std::optional<std::string> pending_manifest_backup_bytes_{};
-
-    std::function<void(core::NoteId)> on_open_or_focus_popout_{};
-    std::function<void(core::NoteId)> on_close_popout_for_note_{};
-    std::function<std::vector<core::PopOutWindowState>()> collect_popout_states_{};
 };
 
 }  // namespace pin_notes::ui

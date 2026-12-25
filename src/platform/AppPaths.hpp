@@ -47,7 +47,7 @@ bool write_file_atomic(std::wstring_view abs_path, std::string_view bytes);
 std::optional<std::wstring> parent_directory_wide(std::wstring_view abs_path);
 
 // Resolves the canonical final filesystem path via GetFinalPathNameByHandleW,
-// strips \\?\UNC\ -> \\ and \\?\<drive>: -> <drive>: case-preservingly (DEC-009),
+// strips \\?\UNC\ -> \\ and \\?\<drive>: -> <drive>: case-preservingly for display,
 // and converts to UTF-8.
 std::optional<std::string> resolve_final_path_utf8(std::wstring_view abs_path);
 

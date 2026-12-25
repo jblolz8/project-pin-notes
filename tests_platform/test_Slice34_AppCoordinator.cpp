@@ -233,11 +233,13 @@ TEST(Slice34_Coordinator, TempNoteLifecyclePersistsFilesAndManifest) {
     CHECK_EQ(loaded_rec->title, std::string("My Scratch.md"));
     CHECK_EQ(loaded_rec->body, std::string("# Hello\r\nWorld"));
 
-    // Delete temp note and verify temp file removal & popout close callback.
-    NoteId closed_popout_id = kInvalidNoteId;
-    coord.set_popout_hooks(nullptr, [&](NoteId nid) { closed_popout_id = nid; }, nullptr);
+    // Delete temp note and verify temp file removal & real pop-out close lifecycle.
+    REQUIRE(coord.init_graphics());
+    REQUIRE(coord.open_or_focus_popout(id, nullptr, false) != nullptr);
+    CHECK_EQ(coord.popout_count(), std::size_t{1});
     CHECK(coord.delete_temporary_note(id));
-    CHECK_EQ(closed_popout_id, id);
+    CHECK(coord.find_popout(id) == nullptr);
+    CHECK_EQ(coord.popout_count(), std::size_t{0});
     CHECK(!read_file_bytes(temp_file).has_value());
 }
 
@@ -380,8 +382,7 @@ TEST(Slice34_Coordinator, SaveNoteAsPromotesTempEvictsCollisionAndDetectsGonePar
     REQUIRE(!appdata.empty() && !docs.empty() && !sub.empty());
 
     AppCoordinator coord{make_temp_services(appdata)};
-    NoteId closed_popout = kInvalidNoteId;
-    coord.set_popout_hooks(nullptr, [&](NoteId nid) { closed_popout = nid; }, nullptr);
+    REQUIRE(coord.init_graphics());
 
     // Promote Temp Note to .txt via save_note_as -> deletes obsolete temp file & updates format.
     const NoteId temp_id = coord.create_temporary_note();
@@ -414,10 +415,16 @@ TEST(Slice34_Coordinator, SaveNoteAsPromotesTempEvictsCollisionAndDetectsGonePar
     const auto open_other = coord.open_file_from_path(*other_u8);
     REQUIRE(open_other.status == OpenFileStatus::Ok);
 
+    // Open a hidden pop-out for temp_id, then Save As other.md onto dest_txt_w -> evicts temp_id
+    // and closes its live pop-out window.
+    REQUIRE(coord.open_or_focus_popout(temp_id, nullptr, false) != nullptr);
+    CHECK_EQ(coord.popout_count(), std::size_t{1});
+
     const auto collide_res = coord.save_note_as(open_other.note_id, *dest_txt_u8);
     CHECK(collide_res.ok);
     CHECK_EQ(collide_res.commit.evicted_id, temp_id);
-    CHECK_EQ(closed_popout, temp_id);
+    CHECK(coord.find_popout(temp_id) == nullptr);
+    CHECK_EQ(coord.popout_count(), std::size_t{0});
     CHECK(coord.store().find(temp_id) == nullptr);
     const auto overwritten_disk = read_file_bytes(dest_txt_w);
     REQUIRE(overwritten_disk.has_value());

@@ -201,4 +201,25 @@ TEST(Md2_Clipboard, InjectableOwnershipTransferFreesOnFailureAndTransfersOnSucce
         CHECK_EQ(env.alloc_calls, 0);
         CHECK_EQ(env.open_calls, 0);
     }
+
+    // 8. GlobalAlloc failure: returns false without locking, freeing, or opening clipboard.
+    {
+        MockClipboardEnv env{};
+        env.fail_alloc = true;
+        CHECK(!copy_utf8_to_clipboard(nullptr, "abc", env.make_ops()));
+        CHECK_EQ(env.alloc_calls, 1);
+        CHECK_EQ(env.lock_calls, 0);
+        CHECK_EQ(env.open_calls, 0);
+        CHECK_EQ(env.free_calls, 0);
+    }
+
+    // 9. Null ClipboardOps callback slot: returns false immediately with zero invocations.
+    {
+        MockClipboardEnv env{};
+        ClipboardOps incomplete = env.make_ops();
+        incomplete.close_clipboard = nullptr;
+        CHECK(!copy_utf8_to_clipboard(nullptr, "abc", incomplete));
+        CHECK_EQ(env.alloc_calls, 0);
+        CHECK_EQ(env.open_calls, 0);
+    }
 }

@@ -30,10 +30,6 @@
 
 namespace pin_notes::ui {
 
-// Copies UTF-8 text to the Windows clipboard as CF_UNICODETEXT (translating lone LF to CRLF)
-// using RAII OpenClipboard/GlobalAlloc guards.
-bool copy_utf8_to_clipboard(HWND owner, std::string_view utf8_text) noexcept;
-
 // Flat callback table emitted by NotePaneView so the shared pane performs zero direct disk I/O.
 struct NotePaneCallbacks {
     std::function<std::uint64_t(core::NoteId, std::string)> on_edit_body;

@@ -643,3 +643,120 @@ TEST(SessionPersistence, ParseManifest_DuplicateScalarOrderAndPopOutFieldsKeepFi
     CHECK((parsed.snapshot.popouts[1].bounds == WindowBounds{15, 25, 300, 200}));
     CHECK(parsed.snapshot.popouts[1].chapters_collapsed);
 }
+
+TEST(SessionPersistence, ParseManifest_CharacterizationSeenPrecedenceAndWireFormat) {
+    // 1. Exact format_version=1 wire format characterization for a complete snapshot.
+    SessionSnapshot snap;
+    snap.format_version = kSessionFormatVersion;
+    snap.next_note_id = 10;
+    snap.active_note_id = 3;
+    snap.main_window.visible = true;
+    snap.main_window.layer = LayerMode::Normal;
+    snap.main_window.bounds = WindowBounds{10, 20, 900, 600};
+    snap.main_window.chapters_collapsed = false;
+    snap.main_window.left_panel_collapsed = true;
+    snap.main_window.left_panel_width_dip = 260;
+    snap.main_window.chapters_panel_width_dip = 230;
+    snap.viewer_font_size_dip = 16;
+
+    NoteRecord temp = make_temp_note(1, "Scratch.md", "body");
+    temp.lock_mode = NoteLockMode::ViewOnly;
+    snap.temp_notes.push_back(temp);
+    snap.opened_notes.push_back(
+        OpenedNoteEntry{3, "C:\\Docs\\Note.md", "My Note", NoteLockMode::ReadOnly});
+    PopOutWindowState pop{};
+    pop.note_id = 3;
+    pop.layer = LayerMode::AlwaysOnTop;
+    pop.bounds = WindowBounds{40, 50, 500, 400};
+    pop.chapters_collapsed = true;
+    pop.chapters_panel_width_dip = 210;
+    snap.popouts.push_back(pop);
+
+    const std::string expected_wire =
+        "format_version=1\n"
+        "next_note_id=10\n"
+        "active_note_id=3\n"
+        "main.visible=true\n"
+        "main.layer=normal\n"
+        "main.bounds=10,20,900,600\n"
+        "main.chapters_collapsed=false\n"
+        "main.left_panel_collapsed=true\n"
+        "main.left_panel_width=260\n"
+        "main.chapters_panel_width=230\n"
+        "viewer.font_size_dip=16\n"
+        "temp.order=1\n"
+        "temp.1.title=Scratch.md\n"
+        "temp.1.lock_mode=view_only\n"
+        "opened.order=3\n"
+        "opened.3.path=C:\\\\Docs\\\\Note.md\n"
+        "opened.3.alias=My Note\n"
+        "opened.3.lock_mode=read_only\n"
+        "popout.order=3\n"
+        "popout.3.layer=always_on_top\n"
+        "popout.3.bounds=40,50,500,400\n"
+        "popout.3.chapters_collapsed=true\n"
+        "popout.3.chapters_panel_width=210\n";
+    CHECK_EQ(serialize_manifest(snap), expected_wire);
+
+    // 2. Seen-flag & malformed-key precedence:
+    // - Malformed escape on temp.<id>.title / opened.<id>.path does NOT mark seen, so a following
+    //   valid line recovers the entity.
+    // - Invalid values on scalar/optional/popout fields DO mark seen, so a following valid line
+    //   is treated as a duplicate and ignored.
+    const std::string tricky =
+        "format_version=1\n"
+        "main.left_panel_collapsed=bogus\n"
+        "main.left_panel_collapsed=true\n"
+        "temp.badkey=1\n"
+        "temp.1.unknown_field=1\n"
+        "temp.1.title=Bad\\qEscape\n"
+        "temp.1.title=Recovered.md\n"
+        "temp.1.title=SecondIgnored.md\n"
+        "temp.1.lock_mode=bogus_lock\n"
+        "temp.1.lock_mode=read_only\n"
+        "temp.2.lock_mode=view_only\n"
+        "opened.badkey=1\n"
+        "opened.3.unknown_field=1\n"
+        "opened.3.path=Bad\\qPath\n"
+        "opened.3.path=C:\\\\Docs\\\\Recovered.md\n"
+        "opened.3.path=C:\\\\Docs\\\\SecondIgnored.md\n"
+        "opened.3.alias=Bad\\qAlias\n"
+        "opened.3.alias=IgnoredAlias\n"
+        "opened.3.lock_mode=bogus_lock\n"
+        "opened.3.lock_mode=view_only\n"
+        "opened.4.alias=OrphanAlias\n"
+        "popout.badkey=1\n"
+        "popout.0.badfield=1\n"
+        "popout.3.badfield=1\n"
+        "popout.3.layer=bogus_layer\n"
+        "popout.3.layer=always_on_top\n";
+
+    const ManifestParseResult parsed = parse_manifest(tricky);
+    CHECK_EQ(parsed.status, ManifestStatus::Ok);
+    CHECK(!parsed.snapshot.main_window.left_panel_collapsed);  // First invalid kept default; second ignored.
+
+    REQUIRE(parsed.snapshot.temp_notes.size() == std::size_t{1});
+    CHECK_EQ(parsed.snapshot.temp_notes[0].id, NoteId{1});
+    CHECK_EQ(parsed.snapshot.temp_notes[0].title, std::string("Recovered.md"));
+    CHECK_EQ(parsed.snapshot.temp_notes[0].lock_mode, NoteLockMode::Unlocked);
+
+    REQUIRE(parsed.snapshot.opened_notes.size() == std::size_t{1});
+    CHECK_EQ(parsed.snapshot.opened_notes[0].id, NoteId{3});
+    CHECK_EQ(parsed.snapshot.opened_notes[0].display_path, std::string("C:\\Docs\\Recovered.md"));
+    CHECK(parsed.snapshot.opened_notes[0].display_alias.empty());
+    CHECK_EQ(parsed.snapshot.opened_notes[0].lock_mode, NoteLockMode::Unlocked);
+
+    REQUIRE(parsed.snapshot.popouts.size() == std::size_t{1});
+    CHECK_EQ(parsed.snapshot.popouts[0].note_id, NoteId{3});
+    CHECK_EQ(parsed.snapshot.popouts[0].layer, LayerMode::Normal);
+
+    CHECK(has_warning_containing(parsed.warnings, "unknown temp key", "temp.badkey"));
+    CHECK(has_warning_containing(parsed.warnings, "unknown temp key", "temp.1.unknown_field"));
+    CHECK(has_warning_containing(parsed.warnings, "unknown opened key", "opened.badkey"));
+    CHECK(has_warning_containing(parsed.warnings, "unknown opened key", "opened.3.unknown_field"));
+    CHECK(has_warning_containing(parsed.warnings, "unknown popout key", "popout.badkey"));
+    CHECK(has_warning_containing(parsed.warnings, "invalid popout note id", "popout.0.badfield"));
+    CHECK(has_warning_containing(parsed.warnings, "unknown popout field", "popout.3.badfield"));
+    CHECK(has_warning_containing(parsed.warnings, "incomplete temp note id 2", "missing required title"));
+    CHECK(has_warning_containing(parsed.warnings, "incomplete opened note id 4", "missing required path"));
+}

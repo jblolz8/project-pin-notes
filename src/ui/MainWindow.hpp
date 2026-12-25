@@ -91,7 +91,7 @@ public:
     // Prompts Save/Discard/Cancel if any Opened Note is Dirty, then destroys window cleanly.
     bool request_quit();
 
-    // Debounced Temporary Note auto-save timer controls (DEC-020).
+    // Debounced Temporary Note auto-save timer controls.
     void schedule_temp_auto_save_timer() noexcept;
     void cancel_temp_auto_save_timer() noexcept;
     bool is_temp_auto_save_timer_armed() const noexcept { return temp_auto_save_timer_armed_; }
@@ -109,7 +109,7 @@ public:
     // Offscreen/direct paint helper for WM_PAINT and deterministic headless DIB tests.
     void paint_to_dc(HDC target_dc);
 
-    // Syncs DEC-013 FileWatcher warning banner from FileWatcher::status() (or test override).
+    // Syncs FileWatcher cap/offline warning banner from FileWatcher::status() (or test override).
     void refresh_watcher_banner();
     void set_watcher_status_override(std::optional<platform::FileWatcherStatus> status_override);
     void set_dialog_hooks(MainWindowDialogHooks hooks);

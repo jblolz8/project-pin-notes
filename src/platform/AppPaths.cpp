@@ -479,7 +479,7 @@ std::optional<std::string> resolve_final_path_utf8(std::wstring_view abs_path) {
     }
     buf.resize(written);
 
-    // Strip Win32 extended-length prefix case-preservingly (DEC-009):
+    // Strip Win32 extended-length prefix case-preservingly for user-facing display paths:
     // "\\?\UNC\Server\Share\..." -> "\\Server\Share\..."
     // "\\?\C:\Dir\Note.md"       -> "C:\Dir\Note.md"
     if (buf.size() >= 8 && buf.compare(0, 4, L"\\\\?\\") == 0 &&

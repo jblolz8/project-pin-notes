@@ -490,7 +490,6 @@ TEST(Slice31_Theme, CoreDefaultsExactCollapseThresholdsDegeneratesAndColorBytes)
     const ui::Win98ChromeMetrics restored_cm = ui::win98_chrome_metrics(false);
     CHECK(restored_cm.outer_inset_dip + restored_cm.button_pad_dip >= 6.0f);
     CHECK_EQ(theme.splitter_thickness_dip, 3.0f);
-    CHECK_EQ(theme.window_opacity, 1.0f);
 
     // Typography heading_dip clamping.
     for (int level : {INT_MIN, -1, 0, 1}) {

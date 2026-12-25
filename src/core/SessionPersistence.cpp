@@ -1,5 +1,6 @@
 #include "core/SessionPersistence.hpp"
 
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -240,6 +241,14 @@ void for_each_line(std::string_view content, Callback&& on_line) {
     }
 }
 
+std::optional<NoteId> parse_valid_note_id(std::string_view sv) noexcept {
+    const auto parsed = parse_int_strict<NoteId>(sv);
+    if (!parsed.has_value() || *parsed == kInvalidNoteId) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
 std::vector<NoteId> parse_id_list(std::string_view value,
                                   std::string_view key_name,
                                   std::size_t line_no,
@@ -257,8 +266,8 @@ std::vector<NoteId> parse_id_list(std::string_view value,
                                            ? value.substr(start)
                                            : value.substr(start, comma - start);
 
-        const auto parsed = parse_int_strict<NoteId>(token);
-        if (!parsed.has_value() || *parsed == kInvalidNoteId) {
+        const auto parsed = parse_valid_note_id(token);
+        if (!parsed.has_value()) {
             warnings.push_back("Line " + std::to_string(line_no) + ": invalid note id \"" +
                                std::string(token) + "\" in " + std::string(key_name));
         } else if (!seen.insert(*parsed).second) {
@@ -329,11 +338,242 @@ struct OpenedBuilder {
 
 struct PopOutBuilder {
     PopOutWindowState state{};
-    bool seen_layer = false;
-    bool seen_bounds = false;
-    bool seen_collapsed = false;
-    bool seen_chapters_width = false;
+    std::array<bool, 4> seen{};
 };
+
+std::optional<int> parse_positive_int(std::string_view sv) noexcept {
+    const auto parsed = parse_int_strict<int>(sv);
+    if (!parsed.has_value() || *parsed <= 0) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
+std::optional<int> parse_clamped_left_width(std::string_view sv) noexcept {
+    const auto parsed = parse_positive_int(sv);
+    return parsed.has_value() ? std::optional<int>(clamp_left_panel_width_dip(*parsed))
+                              : std::nullopt;
+}
+
+std::optional<int> parse_clamped_chapters_width(std::string_view sv) noexcept {
+    const auto parsed = parse_positive_int(sv);
+    return parsed.has_value() ? std::optional<int>(clamp_chapters_panel_width_dip(*parsed))
+                              : std::nullopt;
+}
+
+std::optional<int> parse_normalized_viewer_font(std::string_view sv) noexcept {
+    const auto parsed = parse_positive_int(sv);
+    return parsed.has_value() ? std::optional<int>(normalize_viewer_font_size_dip(*parsed))
+                              : std::nullopt;
+}
+
+bool try_mark_entity_seen(bool& seen_flag,
+                          std::size_t line_no,
+                          std::string_view section,
+                          std::string_view field,
+                          NoteId id,
+                          std::vector<std::string>& warnings) {
+    if (seen_flag) {
+        warnings.push_back("Line " + std::to_string(line_no) + ": duplicate " +
+                           std::string(section) + " " + std::string(field) + " for note id " +
+                           std::to_string(id));
+        return false;
+    }
+    seen_flag = true;
+    return true;
+}
+
+struct EntityKeyParts {
+    std::string_view id_part;
+    std::string_view field;
+};
+
+std::optional<EntityKeyParts> split_entity_key(std::string_view rest) noexcept {
+    const std::size_t dot = rest.find('.');
+    if (dot == std::string_view::npos) {
+        return std::nullopt;
+    }
+    return EntityKeyParts{rest.substr(0, dot), rest.substr(dot + 1)};
+}
+
+struct TopLevelParseState {
+    SessionSnapshot& snapshot;
+    std::vector<std::string>& warnings;
+    std::vector<NoteId> temp_order;
+    std::vector<NoteId> opened_order;
+    std::vector<NoteId> popout_order;
+    bool seen_temp_order = false;
+    bool seen_opened_order = false;
+    bool seen_popout_order = false;
+};
+
+template <auto Member, auto Parser>
+bool apply_snap_field(TopLevelParseState& st, std::string_view, std::string_view val, std::size_t) {
+    const auto parsed = Parser(val);
+    if (!parsed.has_value()) {
+        return false;
+    }
+    st.snapshot.*Member = *parsed;
+    return true;
+}
+
+template <auto Member, auto Parser>
+bool apply_main_field(TopLevelParseState& st, std::string_view, std::string_view val, std::size_t) {
+    const auto parsed = Parser(val);
+    if (!parsed.has_value()) {
+        return false;
+    }
+    st.snapshot.main_window.*Member = *parsed;
+    return true;
+}
+
+template <auto OrderMember, auto SeenMember>
+bool apply_order_field(TopLevelParseState& st,
+                       std::string_view key,
+                       std::string_view val,
+                       std::size_t line_no) {
+    st.*SeenMember = true;
+    st.*OrderMember = parse_id_list(val, key, line_no, st.warnings);
+    return true;
+}
+
+struct TopLevelFieldDesc {
+    std::string_view key;
+    bool (*apply)(TopLevelParseState& state,
+                  std::string_view key,
+                  std::string_view val,
+                  std::size_t line_no);
+};
+
+constexpr std::array<TopLevelFieldDesc, 13> kTopLevelFields{{
+    {"next_note_id", apply_snap_field<&SessionSnapshot::next_note_id, parse_valid_note_id>},
+    {"active_note_id", apply_snap_field<&SessionSnapshot::active_note_id, parse_int_strict<NoteId>>},
+    {"main.visible", apply_main_field<&MainWindowState::visible, parse_bool_strict>},
+    {"main.layer", apply_main_field<&MainWindowState::layer, parse_layer_mode>},
+    {"main.bounds", apply_main_field<&MainWindowState::bounds, parse_bounds>},
+    {"main.chapters_collapsed",
+     apply_main_field<&MainWindowState::chapters_collapsed, parse_bool_strict>},
+    {"main.left_panel_collapsed",
+     apply_main_field<&MainWindowState::left_panel_collapsed, parse_bool_strict>},
+    {"main.left_panel_width",
+     apply_main_field<&MainWindowState::left_panel_width_dip, parse_clamped_left_width>},
+    {"main.chapters_panel_width",
+     apply_main_field<&MainWindowState::chapters_panel_width_dip, parse_clamped_chapters_width>},
+    {"viewer.font_size_dip",
+     apply_snap_field<&SessionSnapshot::viewer_font_size_dip, parse_normalized_viewer_font>},
+    {"temp.order",
+     apply_order_field<&TopLevelParseState::temp_order, &TopLevelParseState::seen_temp_order>},
+    {"opened.order",
+     apply_order_field<&TopLevelParseState::opened_order, &TopLevelParseState::seen_opened_order>},
+    {"popout.order",
+     apply_order_field<&TopLevelParseState::popout_order, &TopLevelParseState::seen_popout_order>},
+}};
+
+template <auto Member, auto Parser>
+bool apply_popout_field(PopOutWindowState& state, std::string_view val) {
+    const auto parsed = Parser(val);
+    if (!parsed.has_value()) {
+        return false;
+    }
+    state.*Member = *parsed;
+    return true;
+}
+
+struct PopOutFieldDesc {
+    std::string_view name;
+    bool (*apply)(PopOutWindowState& state, std::string_view val);
+};
+
+constexpr std::array<PopOutFieldDesc, 4> kPopOutFields{{
+    {"layer", apply_popout_field<&PopOutWindowState::layer, parse_layer_mode>},
+    {"bounds", apply_popout_field<&PopOutWindowState::bounds, parse_bounds>},
+    {"chapters_collapsed",
+     apply_popout_field<&PopOutWindowState::chapters_collapsed, parse_bool_strict>},
+    {"chapters_panel_width",
+     apply_popout_field<&PopOutWindowState::chapters_panel_width_dip, parse_clamped_chapters_width>},
+}};
+static_assert(std::tuple_size_v<decltype(PopOutBuilder::seen)> == kPopOutFields.size());
+
+template <typename BuilderT>
+void apply_required_escaped_field(std::unordered_map<NoteId, BuilderT>& builders,
+                                  std::vector<NoteId>& appearance,
+                                  NoteId id,
+                                  bool BuilderT::* seen_member,
+                                  std::string BuilderT::* value_member,
+                                  std::string_view section,
+                                  std::string_view key,
+                                  std::string_view val,
+                                  std::size_t line_no,
+                                  std::vector<std::string>& warnings) {
+    const auto existing = builders.find(id);
+    if (existing != builders.end() && existing->second.*seen_member) {
+        warnings.push_back("Line " + std::to_string(line_no) + ": duplicate " +
+                           std::string(section) + " note id " + std::to_string(id));
+        return;
+    }
+    auto unescaped = unescape_manifest_value(val);
+    if (!unescaped.has_value()) {
+        warnings.push_back("Line " + std::to_string(line_no) +
+                           ": malformed escape sequence in \"" + std::string(key) + "\"");
+        return;
+    }
+    auto [it, inserted] = builders.try_emplace(id);
+    if (inserted) {
+        appearance.push_back(id);
+    }
+    it->second.*seen_member = true;
+    it->second.*value_member = std::move(*unescaped);
+}
+
+template <typename BuilderT>
+void apply_entity_lock_mode(std::unordered_map<NoteId, BuilderT>& builders,
+                            std::vector<NoteId>& appearance,
+                            NoteId id,
+                            std::string_view section,
+                            std::string_view val,
+                            std::size_t line_no,
+                            std::vector<std::string>& warnings) {
+    auto [it, inserted] = builders.try_emplace(id);
+    if (inserted) {
+        appearance.push_back(id);
+    }
+    if (!try_mark_entity_seen(it->second.seen_lock_mode, line_no, section, "lock_mode", id,
+                              warnings)) {
+        return;
+    }
+    const auto parsed = parse_lock_mode(val);
+    if (!parsed.has_value()) {
+        warnings.push_back("Line " + std::to_string(line_no) + ": invalid " +
+                           std::string(section) + " lock_mode \"" + std::string(val) + "\"");
+        return;
+    }
+    it->second.lock_mode = *parsed;
+}
+
+template <typename BuilderT>
+std::vector<NoteId> prune_incomplete_builders(const std::vector<NoteId>& appearance,
+                                              std::unordered_map<NoteId, BuilderT>& builders,
+                                              bool BuilderT::* required_seen,
+                                              std::string_view section,
+                                              std::string_view field_name,
+                                              std::vector<std::string>& warnings) {
+    std::vector<NoteId> valid_appearance;
+    valid_appearance.reserve(appearance.size());
+    for (NoteId id : appearance) {
+        const auto it = builders.find(id);
+        if (it == builders.end()) {
+            continue;
+        }
+        if (!(it->second.*required_seen)) {
+            warnings.push_back("Dropping incomplete " + std::string(section) + " note id " +
+                               std::to_string(id) + " missing required " + std::string(field_name));
+            builders.erase(it);
+            continue;
+        }
+        valid_appearance.push_back(id);
+    }
+    return valid_appearance;
+}
 
 std::string_view strip_leading_utf8_boms(std::string_view text) noexcept {
     while (true) {
@@ -354,6 +594,27 @@ bool write_temp_note_unchecked(const SessionIO& io, const NoteRecord& note) {
     return io.write_atomic(rel_path, payload);
 }
 
+void append_kv(std::string& out, std::string_view key, std::string_view value) {
+    out.append(key);
+    out.push_back('=');
+    out.append(value);
+    out.push_back('\n');
+}
+
+void append_entity_kv(std::string& out,
+                      std::string_view prefix,
+                      std::string_view id_str,
+                      std::string_view field,
+                      std::string_view value) {
+    out.append(prefix);
+    out.append(id_str);
+    out.push_back('.');
+    out.append(field);
+    out.push_back('=');
+    out.append(value);
+    out.push_back('\n');
+}
+
 }  // namespace
 
 std::string temp_note_rel_path(NoteId id) {
@@ -368,51 +629,23 @@ std::string serialize_manifest(const SessionSnapshot& snapshot) {
     out.reserve(512 + snapshot.temp_notes.size() * 64 + snapshot.opened_notes.size() * 96 +
                 snapshot.popouts.size() * 96);
 
-    out.append("format_version=");
-    out.append(std::to_string(snapshot.format_version));
-    out.push_back('\n');
-
-    out.append("next_note_id=");
-    out.append(std::to_string(snapshot.next_note_id));
-    out.push_back('\n');
-
-    out.append("active_note_id=");
-    out.append(std::to_string(snapshot.active_note_id));
-    out.push_back('\n');
-
-    out.append("main.visible=");
-    out.append(snapshot.main_window.visible ? "true" : "false");
-    out.push_back('\n');
-
-    out.append("main.layer=");
-    out.append(layer_mode_to_string(snapshot.main_window.layer));
-    out.push_back('\n');
-
-    out.append("main.bounds=");
-    out.append(format_bounds(snapshot.main_window.bounds));
-    out.push_back('\n');
-
-    out.append("main.chapters_collapsed=");
-    out.append(snapshot.main_window.chapters_collapsed ? "true" : "false");
-    out.push_back('\n');
-
-    out.append("main.left_panel_collapsed=");
-    out.append(snapshot.main_window.left_panel_collapsed ? "true" : "false");
-    out.push_back('\n');
-
-    out.append("main.left_panel_width=");
-    out.append(std::to_string(
-        clamp_left_panel_width_dip(snapshot.main_window.left_panel_width_dip)));
-    out.push_back('\n');
-
-    out.append("main.chapters_panel_width=");
-    out.append(std::to_string(
-        clamp_chapters_panel_width_dip(snapshot.main_window.chapters_panel_width_dip)));
-    out.push_back('\n');
-
-    out.append("viewer.font_size_dip=");
-    out.append(std::to_string(normalize_viewer_font_size_dip(snapshot.viewer_font_size_dip)));
-    out.push_back('\n');
+    append_kv(out, "format_version", std::to_string(snapshot.format_version));
+    append_kv(out, "next_note_id", std::to_string(snapshot.next_note_id));
+    append_kv(out, "active_note_id", std::to_string(snapshot.active_note_id));
+    append_kv(out, "main.visible", snapshot.main_window.visible ? "true" : "false");
+    append_kv(out, "main.layer", layer_mode_to_string(snapshot.main_window.layer));
+    append_kv(out, "main.bounds", format_bounds(snapshot.main_window.bounds));
+    append_kv(out, "main.chapters_collapsed",
+              snapshot.main_window.chapters_collapsed ? "true" : "false");
+    append_kv(out, "main.left_panel_collapsed",
+              snapshot.main_window.left_panel_collapsed ? "true" : "false");
+    append_kv(out, "main.left_panel_width",
+              std::to_string(clamp_left_panel_width_dip(snapshot.main_window.left_panel_width_dip)));
+    append_kv(out, "main.chapters_panel_width",
+              std::to_string(
+                  clamp_chapters_panel_width_dip(snapshot.main_window.chapters_panel_width_dip)));
+    append_kv(out, "viewer.font_size_dip",
+              std::to_string(normalize_viewer_font_size_dip(snapshot.viewer_font_size_dip)));
 
     std::vector<NoteId> temp_ids;
     temp_ids.reserve(snapshot.temp_notes.size());
@@ -422,17 +655,10 @@ std::string serialize_manifest(const SessionSnapshot& snapshot) {
     append_id_order_line(out, "temp.order", temp_ids);
     for (const auto& note : snapshot.temp_notes) {
         const std::string id_str = std::to_string(note.id);
-        out.append("temp.");
-        out.append(id_str);
-        out.append(".title=");
-        out.append(escape_manifest_value(note.title));
-        out.push_back('\n');
+        append_entity_kv(out, "temp.", id_str, "title", escape_manifest_value(note.title));
         if (note.lock_mode == NoteLockMode::ViewOnly || note.lock_mode == NoteLockMode::ReadOnly) {
-            out.append("temp.");
-            out.append(id_str);
-            out.append(".lock_mode=");
-            out.append(lock_mode_to_string(note.lock_mode));
-            out.push_back('\n');
+            append_entity_kv(out, "temp.", id_str, "lock_mode",
+                             lock_mode_to_string(note.lock_mode));
         }
     }
 
@@ -444,26 +670,17 @@ std::string serialize_manifest(const SessionSnapshot& snapshot) {
     append_id_order_line(out, "opened.order", opened_ids);
     for (const auto& entry : snapshot.opened_notes) {
         const std::string id_str = std::to_string(entry.id);
-        out.append("opened.");
-        out.append(id_str);
-        out.append(".path=");
-        out.append(escape_manifest_value(entry.display_path));
-        out.push_back('\n');
+        append_entity_kv(out, "opened.", id_str, "path",
+                         escape_manifest_value(entry.display_path));
         if (const auto normalized_alias = normalize_display_alias(entry.display_alias);
             normalized_alias.has_value() && !normalized_alias->empty()) {
-            out.append("opened.");
-            out.append(id_str);
-            out.append(".alias=");
-            out.append(escape_manifest_value(*normalized_alias));
-            out.push_back('\n');
+            append_entity_kv(out, "opened.", id_str, "alias",
+                             escape_manifest_value(*normalized_alias));
         }
         if (entry.lock_mode == NoteLockMode::ViewOnly ||
             entry.lock_mode == NoteLockMode::ReadOnly) {
-            out.append("opened.");
-            out.append(id_str);
-            out.append(".lock_mode=");
-            out.append(lock_mode_to_string(entry.lock_mode));
-            out.push_back('\n');
+            append_entity_kv(out, "opened.", id_str, "lock_mode",
+                             lock_mode_to_string(entry.lock_mode));
         }
     }
 
@@ -474,27 +691,14 @@ std::string serialize_manifest(const SessionSnapshot& snapshot) {
     }
     append_id_order_line(out, "popout.order", popout_ids);
     for (const auto& popout : snapshot.popouts) {
-        const std::string prefix = "popout." + std::to_string(popout.note_id) + ".";
-        out.append(prefix);
-        out.append("layer=");
-        out.append(layer_mode_to_string(popout.layer));
-        out.push_back('\n');
-
-        out.append(prefix);
-        out.append("bounds=");
-        out.append(format_bounds(popout.bounds));
-        out.push_back('\n');
-
-        out.append(prefix);
-        out.append("chapters_collapsed=");
-        out.append(popout.chapters_collapsed ? "true" : "false");
-        out.push_back('\n');
-
-        out.append(prefix);
-        out.append("chapters_panel_width=");
-        out.append(std::to_string(
-            clamp_chapters_panel_width_dip(popout.chapters_panel_width_dip)));
-        out.push_back('\n');
+        const std::string id_str = std::to_string(popout.note_id);
+        append_entity_kv(out, "popout.", id_str, "layer", layer_mode_to_string(popout.layer));
+        append_entity_kv(out, "popout.", id_str, "bounds", format_bounds(popout.bounds));
+        append_entity_kv(out, "popout.", id_str, "chapters_collapsed",
+                         popout.chapters_collapsed ? "true" : "false");
+        append_entity_kv(out, "popout.", id_str, "chapters_panel_width",
+                         std::to_string(
+                             clamp_chapters_panel_width_dip(popout.chapters_panel_width_dip)));
     }
 
     return out;
@@ -565,23 +769,8 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
     result.snapshot.format_version = *parsed_version;
 
     // Pass 2: resilient key=value parsing with diagnostic warnings.
-    bool seen_next_note_id = false;
-    bool seen_active_note_id = false;
-    bool seen_main_visible = false;
-    bool seen_main_layer = false;
-    bool seen_main_bounds = false;
-    bool seen_main_collapsed = false;
-    bool seen_main_left_panel_collapsed = false;
-    bool seen_main_left_panel_width = false;
-    bool seen_main_chapters_panel_width = false;
-    bool seen_viewer_font_size = false;
-    bool seen_temp_order = false;
-    bool seen_opened_order = false;
-    bool seen_popout_order = false;
-
-    std::vector<NoteId> temp_order;
-    std::vector<NoteId> opened_order;
-    std::vector<NoteId> popout_order;
+    std::array<bool, kTopLevelFields.size()> seen_top_level{};
+    TopLevelParseState top_state{result.snapshot, result.warnings, {}, {}, {}, false, false, false};
 
     std::unordered_map<NoteId, TempBuilder> temp_builders;
     std::vector<NoteId> temp_appearance;
@@ -605,342 +794,80 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
 
         const std::string_view key = lv.text.substr(0, eq);
         const std::string_view val = lv.text.substr(eq + 1);
-
         if (key == "format_version") {
             return;
         }
 
-        if (key == "next_note_id") {
-            if (seen_next_note_id) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate next_note_id ignored");
+        for (std::size_t i = 0; i < kTopLevelFields.size(); ++i) {
+            if (key == kTopLevelFields[i].key) {
+                if (seen_top_level[i]) {
+                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                              ": duplicate " + std::string(key) + " ignored");
+                    return;
+                }
+                seen_top_level[i] = true;
+                if (!kTopLevelFields[i].apply(top_state, key, val, lv.line_no)) {
+                    result.warnings.push_back("Line " + std::to_string(lv.line_no) + ": invalid " +
+                                              std::string(key) + " \"" + std::string(val) + "\"");
+                }
                 return;
             }
-            seen_next_note_id = true;
-            const auto parsed = parse_int_strict<NoteId>(val);
-            if (!parsed.has_value() || *parsed == kInvalidNoteId) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid next_note_id \"" + std::string(val) + "\"");
-                return;
-            }
-            result.snapshot.next_note_id = *parsed;
-            return;
-        }
-
-        if (key == "active_note_id") {
-            if (seen_active_note_id) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate active_note_id ignored");
-                return;
-            }
-            seen_active_note_id = true;
-            const auto parsed = parse_int_strict<NoteId>(val);
-            if (!parsed.has_value()) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid active_note_id \"" + std::string(val) + "\"");
-                return;
-            }
-            result.snapshot.active_note_id = *parsed;
-            return;
-        }
-
-        if (key == "main.visible") {
-            if (seen_main_visible) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate main.visible ignored");
-                return;
-            }
-            seen_main_visible = true;
-            const auto parsed = parse_bool_strict(val);
-            if (!parsed.has_value()) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid main.visible \"" + std::string(val) + "\"");
-                return;
-            }
-            result.snapshot.main_window.visible = *parsed;
-            return;
-        }
-
-        if (key == "main.layer") {
-            if (seen_main_layer) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate main.layer ignored");
-                return;
-            }
-            seen_main_layer = true;
-            const auto parsed = parse_layer_mode(val);
-            if (!parsed.has_value()) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid main.layer \"" + std::string(val) + "\"");
-                return;
-            }
-            result.snapshot.main_window.layer = *parsed;
-            return;
-        }
-
-        if (key == "main.bounds") {
-            if (seen_main_bounds) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate main.bounds ignored");
-                return;
-            }
-            seen_main_bounds = true;
-            const auto parsed = parse_bounds(val);
-            if (!parsed.has_value()) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid main.bounds \"" + std::string(val) + "\"");
-                return;
-            }
-            result.snapshot.main_window.bounds = *parsed;
-            return;
-        }
-
-        if (key == "main.chapters_collapsed") {
-            if (seen_main_collapsed) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate main.chapters_collapsed ignored");
-                return;
-            }
-            seen_main_collapsed = true;
-            const auto parsed = parse_bool_strict(val);
-            if (!parsed.has_value()) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid main.chapters_collapsed \"" +
-                                          std::string(val) + "\"");
-                return;
-            }
-            result.snapshot.main_window.chapters_collapsed = *parsed;
-            return;
-        }
-
-        if (key == "main.left_panel_collapsed") {
-            if (seen_main_left_panel_collapsed) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate main.left_panel_collapsed ignored");
-                return;
-            }
-            seen_main_left_panel_collapsed = true;
-            const auto parsed = parse_bool_strict(val);
-            if (!parsed.has_value()) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid main.left_panel_collapsed \"" +
-                                          std::string(val) + "\"");
-                return;
-            }
-            result.snapshot.main_window.left_panel_collapsed = *parsed;
-            return;
-        }
-
-        if (key == "main.left_panel_width") {
-            if (seen_main_left_panel_width) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate main.left_panel_width ignored");
-                return;
-            }
-            seen_main_left_panel_width = true;
-            const auto parsed = parse_int_strict<int>(val);
-            if (!parsed.has_value() || *parsed <= 0) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid main.left_panel_width \"" +
-                                          std::string(val) + "\"");
-                return;
-            }
-            result.snapshot.main_window.left_panel_width_dip = clamp_left_panel_width_dip(*parsed);
-            return;
-        }
-
-        if (key == "main.chapters_panel_width") {
-            if (seen_main_chapters_panel_width) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate main.chapters_panel_width ignored");
-                return;
-            }
-            seen_main_chapters_panel_width = true;
-            const auto parsed = parse_int_strict<int>(val);
-            if (!parsed.has_value() || *parsed <= 0) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid main.chapters_panel_width \"" +
-                                          std::string(val) + "\"");
-                return;
-            }
-            result.snapshot.main_window.chapters_panel_width_dip =
-                clamp_chapters_panel_width_dip(*parsed);
-            return;
-        }
-
-        if (key == "viewer.font_size_dip") {
-            if (seen_viewer_font_size) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate viewer.font_size_dip ignored");
-                return;
-            }
-            seen_viewer_font_size = true;
-            const auto parsed = parse_int_strict<int>(val);
-            if (!parsed.has_value() || *parsed <= 0) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid viewer.font_size_dip \"" +
-                                          std::string(val) + "\"");
-                return;
-            }
-            result.snapshot.viewer_font_size_dip = normalize_viewer_font_size_dip(*parsed);
-            return;
-        }
-
-        if (key == "temp.order") {
-            if (seen_temp_order) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate temp.order ignored");
-                return;
-            }
-            seen_temp_order = true;
-            temp_order = parse_id_list(val, key, lv.line_no, result.warnings);
-            return;
-        }
-
-        if (key == "opened.order") {
-            if (seen_opened_order) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate opened.order ignored");
-                return;
-            }
-            seen_opened_order = true;
-            opened_order = parse_id_list(val, key, lv.line_no, result.warnings);
-            return;
-        }
-
-        if (key == "popout.order") {
-            if (seen_popout_order) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate popout.order ignored");
-                return;
-            }
-            seen_popout_order = true;
-            popout_order = parse_id_list(val, key, lv.line_no, result.warnings);
-            return;
         }
 
         if (key.starts_with("temp.")) {
-            const std::string_view rest = key.substr(5);
-            const std::size_t dot = rest.find('.');
-            if (dot == std::string_view::npos) {
+            const auto parts = split_entity_key(key.substr(5));
+            if (!parts.has_value() || (parts->field != "title" && parts->field != "lock_mode")) {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
                                           ": unknown temp key \"" + std::string(key) + "\"");
                 return;
             }
-            const std::string_view field = rest.substr(dot + 1);
-            if (field != "title" && field != "lock_mode") {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": unknown temp key \"" + std::string(key) + "\"");
-                return;
-            }
-            const auto id = parse_int_strict<NoteId>(rest.substr(0, dot));
-            if (!id.has_value() || *id == kInvalidNoteId) {
+            const auto id = parse_valid_note_id(parts->id_part);
+            if (!id.has_value()) {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
                                           ": invalid temp note id in \"" + std::string(key) + "\"");
                 return;
             }
-
-            if (field == "title") {
-                const auto existing = temp_builders.find(*id);
-                if (existing != temp_builders.end() && existing->second.seen_title) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": duplicate temp note id " + std::to_string(*id));
-                    return;
-                }
-                const auto unescaped = unescape_manifest_value(val);
-                if (!unescaped.has_value()) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": malformed escape sequence in \"" +
-                                              std::string(key) + "\"");
-                    return;
-                }
-                auto [it, inserted] = temp_builders.try_emplace(*id);
-                if (inserted) {
-                    temp_appearance.push_back(*id);
-                }
-                it->second.seen_title = true;
-                it->second.title = std::move(*unescaped);
-                return;
+            if (parts->field == "title") {
+                apply_required_escaped_field(temp_builders, temp_appearance, *id,
+                                             &TempBuilder::seen_title, &TempBuilder::title, "temp",
+                                             key, val, lv.line_no, result.warnings);
+            } else {
+                apply_entity_lock_mode(temp_builders, temp_appearance, *id, "temp", val, lv.line_no,
+                                       result.warnings);
             }
-
-            auto [it, inserted] = temp_builders.try_emplace(*id);
-            if (inserted) {
-                temp_appearance.push_back(*id);
-            }
-            if (it->second.seen_lock_mode) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate temp lock_mode for note id " +
-                                          std::to_string(*id));
-                return;
-            }
-            it->second.seen_lock_mode = true;
-            const auto parsed = parse_lock_mode(val);
-            if (!parsed.has_value()) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid temp lock_mode \"" + std::string(val) + "\"");
-                return;
-            }
-            it->second.lock_mode = *parsed;
             return;
         }
 
         if (key.starts_with("opened.")) {
-            const std::string_view rest = key.substr(7);
-            const std::size_t dot = rest.find('.');
-            if (dot == std::string_view::npos) {
+            const auto parts = split_entity_key(key.substr(7));
+            if (!parts.has_value() || (parts->field != "path" && parts->field != "alias" &&
+                                       parts->field != "lock_mode")) {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
                                           ": unknown opened key \"" + std::string(key) + "\"");
                 return;
             }
-            const std::string_view field = rest.substr(dot + 1);
-            if (field != "path" && field != "alias" && field != "lock_mode") {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": unknown opened key \"" + std::string(key) + "\"");
-                return;
-            }
-            const auto id = parse_int_strict<NoteId>(rest.substr(0, dot));
-            if (!id.has_value() || *id == kInvalidNoteId) {
+            const auto id = parse_valid_note_id(parts->id_part);
+            if (!id.has_value()) {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
                                           ": invalid opened note id in \"" + std::string(key) +
                                           "\"");
                 return;
             }
-
-            if (field == "path") {
-                const auto existing = opened_builders.find(*id);
-                if (existing != opened_builders.end() && existing->second.seen_path) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": duplicate opened note id " + std::to_string(*id));
-                    return;
-                }
-                const auto unescaped = unescape_manifest_value(val);
-                if (!unescaped.has_value()) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": malformed escape sequence in \"" +
-                                              std::string(key) + "\"");
-                    return;
-                }
+            if (parts->field == "path") {
+                apply_required_escaped_field(opened_builders, opened_appearance, *id,
+                                             &OpenedBuilder::seen_path, &OpenedBuilder::path,
+                                             "opened", key, val, lv.line_no, result.warnings);
+                return;
+            }
+            if (parts->field == "alias") {
                 auto [it, inserted] = opened_builders.try_emplace(*id);
                 if (inserted) {
                     opened_appearance.push_back(*id);
                 }
-                it->second.seen_path = true;
-                it->second.path = std::move(*unescaped);
-                return;
-            }
-
-            auto [it, inserted] = opened_builders.try_emplace(*id);
-            if (inserted) {
-                opened_appearance.push_back(*id);
-            }
-            if (field == "alias") {
-                if (it->second.seen_alias) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": duplicate opened alias for note id " +
-                                              std::to_string(*id));
+                if (!try_mark_entity_seen(it->second.seen_alias, lv.line_no, "opened", "alias", *id,
+                                          result.warnings)) {
                     return;
                 }
-                it->second.seen_alias = true;
                 const auto unescaped = unescape_manifest_value(val);
                 if (!unescaped.has_value()) {
                     result.warnings.push_back("Line " + std::to_string(lv.line_no) +
@@ -960,43 +887,33 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
                 }
                 return;
             }
-
-            if (it->second.seen_lock_mode) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": duplicate opened lock_mode for note id " +
-                                          std::to_string(*id));
-                return;
-            }
-            it->second.seen_lock_mode = true;
-            const auto parsed = parse_lock_mode(val);
-            if (!parsed.has_value()) {
-                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                          ": invalid opened lock_mode \"" + std::string(val) +
-                                          "\"");
-                return;
-            }
-            it->second.lock_mode = *parsed;
+            apply_entity_lock_mode(opened_builders, opened_appearance, *id, "opened", val,
+                                   lv.line_no, result.warnings);
             return;
         }
 
         if (key.starts_with("popout.")) {
-            const std::string_view rest = key.substr(7);
-            const std::size_t dot = rest.find('.');
-            if (dot == std::string_view::npos) {
+            const auto parts = split_entity_key(key.substr(7));
+            if (!parts.has_value()) {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
                                           ": unknown popout key \"" + std::string(key) + "\"");
                 return;
             }
-            const auto id = parse_int_strict<NoteId>(rest.substr(0, dot));
-            if (!id.has_value() || *id == kInvalidNoteId) {
+            const auto id = parse_valid_note_id(parts->id_part);
+            if (!id.has_value()) {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
                                           ": invalid popout note id in \"" + std::string(key) +
                                           "\"");
                 return;
             }
-            const std::string_view field = rest.substr(dot + 1);
-            if (field != "layer" && field != "bounds" && field != "chapters_collapsed" &&
-                field != "chapters_panel_width") {
+            std::size_t field_idx = kPopOutFields.size();
+            for (std::size_t i = 0; i < kPopOutFields.size(); ++i) {
+                if (parts->field == kPopOutFields[i].name) {
+                    field_idx = i;
+                    break;
+                }
+            }
+            if (field_idx == kPopOutFields.size()) {
                 result.warnings.push_back("Line " + std::to_string(lv.line_no) +
                                           ": unknown popout field \"" + std::string(key) + "\"");
                 return;
@@ -1007,73 +924,14 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
                 it->second.state.note_id = *id;
                 popout_appearance.push_back(*id);
             }
-            PopOutBuilder& builder = it->second;
-
-            if (field == "layer") {
-                if (builder.seen_layer) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": duplicate popout layer for note id " +
-                                              std::to_string(*id));
-                    return;
-                }
-                builder.seen_layer = true;
-                const auto parsed = parse_layer_mode(val);
-                if (!parsed.has_value()) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": invalid popout layer \"" + std::string(val) +
-                                              "\"");
-                    return;
-                }
-                builder.state.layer = *parsed;
-            } else if (field == "bounds") {
-                if (builder.seen_bounds) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": duplicate popout bounds for note id " +
-                                              std::to_string(*id));
-                    return;
-                }
-                builder.seen_bounds = true;
-                const auto parsed = parse_bounds(val);
-                if (!parsed.has_value()) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": invalid popout bounds \"" + std::string(val) +
-                                              "\"");
-                    return;
-                }
-                builder.state.bounds = *parsed;
-            } else if (field == "chapters_collapsed") {
-                if (builder.seen_collapsed) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": duplicate popout chapters_collapsed for note id " +
-                                              std::to_string(*id));
-                    return;
-                }
-                builder.seen_collapsed = true;
-                const auto parsed = parse_bool_strict(val);
-                if (!parsed.has_value()) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": invalid popout chapters_collapsed \"" +
-                                              std::string(val) + "\"");
-                    return;
-                }
-                builder.state.chapters_collapsed = *parsed;
-            } else if (field == "chapters_panel_width") {
-                if (builder.seen_chapters_width) {
-                    result.warnings.push_back(
-                        "Line " + std::to_string(lv.line_no) +
-                        ": duplicate popout chapters_panel_width for note id " +
-                        std::to_string(*id));
-                    return;
-                }
-                builder.seen_chapters_width = true;
-                const auto parsed = parse_int_strict<int>(val);
-                if (!parsed.has_value() || *parsed <= 0) {
-                    result.warnings.push_back("Line " + std::to_string(lv.line_no) +
-                                              ": invalid popout chapters_panel_width \"" +
-                                              std::string(val) + "\"");
-                    return;
-                }
-                builder.state.chapters_panel_width_dip = clamp_chapters_panel_width_dip(*parsed);
+            if (!try_mark_entity_seen(it->second.seen[field_idx], lv.line_no, "popout",
+                                      parts->field, *id, result.warnings)) {
+                return;
+            }
+            if (!kPopOutFields[field_idx].apply(it->second.state, val)) {
+                result.warnings.push_back("Line " + std::to_string(lv.line_no) +
+                                          ": invalid popout " + std::string(parts->field) + " \"" +
+                                          std::string(val) + "\"");
             }
             return;
         }
@@ -1083,45 +941,19 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
     });
 
     // Drop incomplete temp/opened builders missing their required .title / .path.
-    std::vector<NoteId> valid_temp_appearance;
-    valid_temp_appearance.reserve(temp_appearance.size());
-    for (NoteId id : temp_appearance) {
-        const auto it = temp_builders.find(id);
-        if (it == temp_builders.end()) {
-            continue;
-        }
-        if (!it->second.seen_title) {
-            result.warnings.push_back("Dropping incomplete temp note id " + std::to_string(id) +
-                                      " missing required title");
-            temp_builders.erase(it);
-            continue;
-        }
-        valid_temp_appearance.push_back(id);
-    }
-
-    std::vector<NoteId> valid_opened_appearance;
-    valid_opened_appearance.reserve(opened_appearance.size());
-    for (NoteId id : opened_appearance) {
-        const auto it = opened_builders.find(id);
-        if (it == opened_builders.end()) {
-            continue;
-        }
-        if (!it->second.seen_path) {
-            result.warnings.push_back("Dropping incomplete opened note id " + std::to_string(id) +
-                                      " missing required path");
-            opened_builders.erase(it);
-            continue;
-        }
-        valid_opened_appearance.push_back(id);
-    }
+    const std::vector<NoteId> valid_temp_appearance = prune_incomplete_builders(
+        temp_appearance, temp_builders, &TempBuilder::seen_title, "temp", "title", result.warnings);
+    const std::vector<NoteId> valid_opened_appearance = prune_incomplete_builders(
+        opened_appearance, opened_builders, &OpenedBuilder::seen_path, "opened", "path",
+        result.warnings);
 
     // Assemble ordered Temporary Notes, Opened Notes, and Pop-Outs with integrity checks.
     std::unordered_set<NoteId> valid_note_ids;
     NoteId max_note_id = 0;
 
     const std::vector<NoteId> ordered_temp_ids = resolve_ordered_ids(
-        seen_temp_order, temp_order, valid_temp_appearance, temp_builders, "temp",
-        result.warnings);
+        top_state.seen_temp_order, top_state.temp_order, valid_temp_appearance, temp_builders,
+        "temp", result.warnings);
     result.snapshot.temp_notes.reserve(ordered_temp_ids.size());
     for (NoteId id : ordered_temp_ids) {
         TempBuilder& builder = temp_builders[id];
@@ -1138,8 +970,8 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
     }
 
     const std::vector<NoteId> ordered_opened_ids = resolve_ordered_ids(
-        seen_opened_order, opened_order, valid_opened_appearance, opened_builders, "opened",
-        result.warnings);
+        top_state.seen_opened_order, top_state.opened_order, valid_opened_appearance,
+        opened_builders, "opened", result.warnings);
     std::unordered_set<std::string> seen_canonical_paths;
     result.snapshot.opened_notes.reserve(ordered_opened_ids.size());
     for (NoteId id : ordered_opened_ids) {
@@ -1180,8 +1012,8 @@ ManifestParseResult parse_manifest(std::string_view raw_utf8_bytes) {
     }
 
     const std::vector<NoteId> ordered_popout_ids = resolve_ordered_ids(
-        seen_popout_order, popout_order, popout_appearance, popout_builders, "popout",
-        result.warnings);
+        top_state.seen_popout_order, top_state.popout_order, popout_appearance, popout_builders,
+        "popout", result.warnings);
     result.snapshot.popouts.reserve(ordered_popout_ids.size());
     for (NoteId id : ordered_popout_ids) {
         if (valid_note_ids.find(id) == valid_note_ids.end()) {

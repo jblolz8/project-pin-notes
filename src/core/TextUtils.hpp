@@ -69,4 +69,9 @@ std::uint64_t fnv1a_64(std::string_view data) noexcept;
 // Returns true iff mark_offset is valid and surrounded by '[' and ']'.
 bool patch_task_checkbox(std::string& bom_free_body, std::size_t mark_offset) noexcept;
 
+// Strictly allowlists case-insensitive http://, https://, and mailto: URLs (<= 32767 bytes,
+// valid UTF-8, no outer spaces or ASCII control chars < 0x20 / 0x7F), rejecting dangerous
+// schemes, UNC paths, and blank/hostless targets.
+bool is_safe_hyperlink_url(std::string_view href) noexcept;
+
 }  // namespace pin_notes::core

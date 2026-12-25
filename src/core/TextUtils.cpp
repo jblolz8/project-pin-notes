@@ -17,6 +17,18 @@ bool is_ascii_alpha(char c) noexcept {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
+bool starts_with_ascii_icase(std::string_view text, std::string_view prefix) noexcept {
+    if (text.size() < prefix.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        if (ascii_tolower(text[i]) != ascii_tolower(prefix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool contains_ascii_control_char(std::string_view text) noexcept {
     for (char c : text) {
         const auto b = static_cast<unsigned char>(c);
@@ -290,7 +302,7 @@ std::string canonicalize_windows_path_key_utf8(std::string_view path) {
         norm.push_back(c == '/' ? '\\' : ascii_tolower(c));
     }
 
-    // Strip Win32 extended-length prefixes (DEC-009):
+    // Strip Win32 extended-length prefixes so lexical keys match standard drive/UNC paths:
     // "\\?\unc\server\share\..." -> "\\server\share\..."
     // "\\?\c:\..."               -> "c:\..."
     if (norm.size() >= 8 && norm.compare(0, 8, "\\\\?\\unc\\") == 0) {
@@ -421,6 +433,43 @@ bool patch_task_checkbox(std::string& bom_free_body, std::size_t mark_offset) no
         mark = ' ';
         return true;
     }
+    return false;
+}
+
+bool is_safe_hyperlink_url(std::string_view href) noexcept {
+    constexpr std::size_t kMaxHyperlinkLength = 32767u;
+    if (href.empty() || href.size() > kMaxHyperlinkLength) {
+        return false;
+    }
+    if (href.front() == ' ' || href.back() == ' ') {
+        return false;
+    }
+    if (contains_ascii_control_char(href)) {
+        return false;
+    }
+    if (!is_valid_utf8(href)) {
+        return false;
+    }
+
+    std::size_t http_prefix_len = 0;
+    if (starts_with_ascii_icase(href, "https://")) {
+        http_prefix_len = 8u;
+    } else if (starts_with_ascii_icase(href, "http://")) {
+        http_prefix_len = 7u;
+    }
+    if (http_prefix_len != 0u) {
+        const std::string_view rest = href.substr(http_prefix_len);
+        if (rest.empty() || rest.front() == ' ' || rest.front() == '/' || rest.front() == '\\') {
+            return false;
+        }
+        return rest.find(' ') == std::string_view::npos;
+    }
+
+    if (starts_with_ascii_icase(href, "mailto:")) {
+        const std::string_view rest = href.substr(7u);
+        return !rest.empty() && rest.front() != ' ';
+    }
+
     return false;
 }
 
